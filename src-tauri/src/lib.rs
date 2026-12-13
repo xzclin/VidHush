@@ -1,7 +1,7 @@
-use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload};
-use aes_gcm::aead::rand_core::RngCore;
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use pbkdf2::pbkdf2_hmac;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -237,7 +237,7 @@ fn load_data(dir: &Path) -> Data {
 
 fn save_data(dir: &Path, data: &Data) -> Result<(), String> {
     let file = dir.join("vidhush.json");
-    let text = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(data).map_err(|_| "密钥长度错误".to_string())?;
     fs::write(&file, text).map_err(|e| format!("保存索引失败: {}", e))
 }
 
@@ -484,10 +484,10 @@ fn chunk_aad(index: u64) -> [u8; 13] {
 fn encrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, String> {
     let mut salt = [0u8; 16];
     let mut prefix = [0u8; 4];
-    OsRng.fill_bytes(&mut salt);
-    OsRng.fill_bytes(&mut prefix);
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut prefix);
     let key = file_key(master, &salt);
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "密钥长度错误".to_string())?;
 
     let input = File::open(src).map_err(|e| format!("打开失败: {}", e))?;
     let mut reader = BufReader::with_capacity(CHUNK, input);
@@ -503,7 +503,7 @@ fn encrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, St
     header[8..24].copy_from_slice(&salt);
     header[24..28].copy_from_slice(&prefix);
     header[28..32].copy_from_slice(&(CHUNK as u32).to_le_bytes());
-    writer.write_all(&header).map_err(|e| e.to_string())?;
+    writer.write_all(&header).map_err(|_| "密钥长度错误".to_string())?;
 
     let mut buf = vec![0u8; CHUNK];
     let mut index: u64 = 0;
@@ -530,13 +530,13 @@ fn encrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, St
                 },
             )
             .map_err(|_| "加密失败".to_string())?;
-        writer.write_all(&ct).map_err(|e| e.to_string())?;
+        writer.write_all(&ct).map_err(|_| "密钥长度错误".to_string())?;
         index += 1;
         if filled < CHUNK {
             break;
         }
     }
-    writer.flush().map_err(|e| e.to_string())?;
+    writer.flush().map_err(|_| "密钥长度错误".to_string())?;
     Ok(target)
 }
 
@@ -562,7 +562,7 @@ fn decrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, St
     };
 
     let key = file_key(master, &salt);
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "密钥长度错误".to_string())?;
 
     let target = free_path(dst);
     if let Some(parent) = target.parent() {
@@ -600,13 +600,13 @@ fn decrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, St
                 },
             )
             .map_err(|_| "解密失败：密码不对或文件被改过".to_string())?;
-        writer.write_all(&pt).map_err(|e| e.to_string())?;
+        writer.write_all(&pt).map_err(|_| "密钥长度错误".to_string())?;
         index += 1;
         if filled < want {
             break;
         }
     }
-    writer.flush().map_err(|e| e.to_string())?;
+    writer.flush().map_err(|_| "密钥长度错误".to_string())?;
     Ok(target)
 }
 
@@ -695,11 +695,12 @@ fn check_access(state: State<'_, AppState>) -> Vec<RootInfo> {
     let data = take(&state);
     let mut out: Vec<RootInfo> = Vec::new();
     for r in scan_dirs(&data) {
-        let p = Path::new(&r);
+        let exists = Path::new(&r).is_dir();
+        let readable = fs::read_dir(Path::new(&r)).is_ok();
         out.push(RootInfo {
             path: r,
-            exists: p.is_dir(),
-            readable: fs::read_dir(p).is_ok(),
+            exists,
+            readable,
         });
     }
     out
@@ -711,7 +712,7 @@ fn setup_password(state: State<'_, AppState>, password: String) -> Result<(), St
         return Err("密码至少 4 位".into());
     }
     let mut salt = [0u8; 16];
-    OsRng.fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut salt);
     let key = derive_key(&password, &salt);
     let mut data = take(&state);
     data.settings.salt = hex(&salt);
