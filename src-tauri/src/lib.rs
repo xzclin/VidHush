@@ -1,0 +1,1118 @@
+use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload};
+use aes_gcm::aead::rand_core::RngCore;
+use aes_gcm::{Aes256Gcm, Nonce};
+use pbkdf2::pbkdf2_hmac;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{Manager, State};
+
+/// 私密后缀：`movie.mp4` -> `movie.mp4.vhush`
+pub const VAULT_EXT: &str = "vhush";
+const MAGIC: &[u8; 8] = b"VHUSH1\x00\x00";
+const HEADER_LEN: usize = 32; // magic 8 + salt 16 + nonce_prefix 4 + chunk 4
+const CHUNK: usize = 4 * 1024 * 1024;
+const PBKDF2_ROUNDS: u32 = 120_000;
+
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "m4v", "mkv", "avi", "mov", "wmv", "flv", "webm", "3gp", "3g2", "ts", "m2ts", "mpg",
+    "mpeg", "rmvb", "ogv", "asf",
+];
+
+const MAX_SCAN_DEPTH: usize = 4;
+const MAX_ENTRIES: usize = 4000;
+
+// ---------------------------------------------------------------- 数据结构
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemMeta {
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub added_at: u64,
+    #[serde(default)]
+    pub origin_dir: String,
+    #[serde(default)]
+    pub original_name: String,
+    #[serde(default)]
+    pub encrypted: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Category {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    #[serde(default)]
+    pub mode: String,   // rename | aes
+    #[serde(default)]
+    pub player: String, // builtin | system
+    #[serde(default)]
+    pub vault_dir: String,
+    #[serde(default)]
+    pub salt: String,       // hex, 密码派生用
+    #[serde(default)]
+    pub key_hash: String,   // hex，校验密码
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            mode: "rename".into(),
+            player: "builtin".into(),
+            vault_dir: String::new(),
+            salt: String::new(),
+            key_hash: String::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Data {
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
+    pub categories: Vec<Category>,
+    #[serde(default)]
+    pub items: HashMap<String, ItemMeta>,
+    #[serde(default)]
+    pub settings: Settings,
+}
+
+impl Default for Data {
+    fn default() -> Self {
+        Data {
+            roots: default_roots(),
+            categories: vec![Category {
+                id: "default".into(),
+                name: "私密".into(),
+            }],
+            items: HashMap::new(),
+            settings: Settings::default(),
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicSettings {
+    pub mode: String,
+    pub player: String,
+    pub vault_dir: String,
+    pub has_password: bool,
+    pub locked: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub path: String,
+    pub name: String,
+    pub ext: String,
+    pub size: u64,
+    pub modified: u64,
+    pub category: String,
+    pub added_at: u64,
+    pub encrypted: bool,
+    pub origin_dir: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoFile {
+    pub path: String,
+    pub name: String,
+    pub ext: String,
+    pub size: u64,
+    pub modified: u64,
+    pub hidden: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RootInfo {
+    pub path: String,
+    pub exists: bool,
+    pub readable: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Volume {
+    pub path: String,
+    pub label: String,
+    pub removable: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub roots: Vec<String>,
+    pub categories: Vec<Category>,
+    pub entries: Vec<Entry>,
+    pub platform: String,
+    pub settings: PublicSettings,
+}
+
+pub struct AppState {
+    pub dir: PathBuf,
+    pub cache: PathBuf,
+    pub data: Mutex<Data>,
+    pub key: Mutex<Option<[u8; 32]>>,
+}
+
+// ---------------------------------------------------------------- 工具
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn default_roots() -> Vec<String> {
+    let mut base = std::env::var("EXTERNAL_STORAGE").unwrap_or_default();
+    if base.trim().is_empty() {
+        base = "/storage/emulated/0".into();
+    }
+    let base = base.trim_end_matches('/').to_string();
+    let mut roots = Vec::new();
+    for c in ["Movies", "DCIM/Camera", "Download", "Pictures"] {
+        let p = format!("{}/{}", base, c);
+        if Path::new(&p).is_dir() {
+            roots.push(p);
+        }
+    }
+    if roots.is_empty() {
+        roots.push(base);
+    }
+    roots
+}
+
+fn load_data(dir: &Path) -> Data {
+    let file = dir.join("vidhush.json");
+    if let Ok(text) = fs::read_to_string(&file) {
+        if let Ok(data) = serde_json::from_str::<Data>(&text) {
+            return data;
+        }
+    }
+    Data::default()
+}
+
+fn save_data(dir: &Path, data: &Data) -> Result<(), String> {
+    let file = dir.join("vidhush.json");
+    let text = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+    fs::write(&file, text).map_err(|e| format!("保存索引失败: {}", e))
+}
+
+fn is_vault_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(&format!(".{}", VAULT_EXT))
+}
+
+fn strip_vault(name: &str) -> Option<&str> {
+    if is_vault_name(name) && name.len() > VAULT_EXT.len() + 1 {
+        Some(&name[..name.len() - VAULT_EXT.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn ext_of(name: &str) -> String {
+    match Path::new(name).extension() {
+        Some(e) => e.to_string_lossy().to_ascii_lowercase(),
+        None => String::new(),
+    }
+}
+
+fn is_video_name(name: &str) -> bool {
+    VIDEO_EXTS.contains(&ext_of(name).as_str())
+}
+
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_ENTRIES {
+        return;
+    }
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    for item in rd.flatten() {
+        if out.len() >= MAX_ENTRIES {
+            return;
+        }
+        let name = item.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.starts_with("vidhush-") {
+            continue;
+        }
+        let ft = match item.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if ft.is_dir() {
+            walk(&item.path(), depth + 1, out);
+        } else if ft.is_file() {
+            out.push(item.path());
+        }
+    }
+}
+
+fn collect_files(dirs: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for d in dirs {
+        let p = Path::new(d);
+        if p.is_dir() {
+            walk(p, 0, &mut out);
+        }
+    }
+    out
+}
+
+fn scan_dirs(data: &Data) -> Vec<String> {
+    let mut dirs = data.roots.clone();
+    if !data.settings.vault_dir.trim().is_empty() && !dirs.contains(&data.settings.vault_dir) {
+        dirs.push(data.settings.vault_dir.clone());
+    }
+    dirs
+}
+
+fn to_entry(path: &Path, meta: &ItemMeta) -> Option<Entry> {
+    let file_name = path.file_name()?.to_string_lossy().to_string();
+    let shown = strip_vault(&file_name)?.to_string();
+    let md = fs::metadata(path).ok();
+    let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified = md
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(Entry {
+        path: path.to_string_lossy().to_string(),
+        name: shown.clone(),
+        ext: ext_of(&shown),
+        size,
+        modified,
+        category: if meta.category.is_empty() {
+            "default".into()
+        } else {
+            meta.category.clone()
+        },
+        added_at: if meta.added_at == 0 {
+            modified
+        } else {
+            meta.added_at
+        },
+        encrypted: meta.encrypted,
+        origin_dir: meta.origin_dir.clone(),
+    })
+}
+
+fn scan_vault(data: &Data) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    for p in collect_files(&scan_dirs(data)) {
+        let name = match p.file_name() {
+            Some(n) => n.to_string_lossy().to_string(),
+            None => continue,
+        };
+        if !is_vault_name(&name) {
+            continue;
+        }
+        let key = p.to_string_lossy().to_string();
+        let meta = match data.items.get(&key) {
+            Some(m) => m.clone(),
+            None => ItemMeta {
+                category: "default".into(),
+                added_at: 0,
+                origin_dir: p
+                    .parent()
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                original_name: strip_vault(&name).unwrap_or("").to_string(),
+                encrypted: false,
+            },
+        };
+        if let Some(e) = to_entry(&p, &meta) {
+            entries.push(e);
+        }
+    }
+    entries.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| a.name.cmp(&b.name)));
+    entries
+}
+
+fn scan_plain_videos(data: &Data) -> Vec<VideoFile> {
+    let mut out: Vec<VideoFile> = Vec::new();
+    for p in collect_files(&data.roots) {
+        let name = match p.file_name() {
+            Some(n) => n.to_string_lossy().to_string(),
+            None => continue,
+        };
+        if name.starts_with('.') || is_vault_name(&name) || !is_video_name(&name) {
+            continue;
+        }
+        let md = fs::metadata(&p).ok();
+        let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
+        if size < 1024 {
+            continue;
+        }
+        let modified = md
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        out.push(VideoFile {
+            path: p.to_string_lossy().to_string(),
+            name: name.clone(),
+            ext: ext_of(&name),
+            size,
+            modified,
+            hidden: false,
+        });
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out
+}
+
+fn free_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    for i in 1..500 {
+        let candidate = parent.join(format!("{}-{}", i, stem));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn move_file(src: &Path, dst: &Path) -> Result<PathBuf, String> {
+    let target = free_path(dst);
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::rename(src, &target).is_ok() {
+        return Ok(target);
+    }
+    // 跨分区（比如内部存储 -> SD 卡）走复制 + 删除
+    fs::copy(src, &target).map_err(|e| format!("复制失败: {}", e))?;
+    let _ = fs::remove_file(src);
+    Ok(target)
+}
+
+fn take(state: &AppState) -> std::sync::MutexGuard<'_, Data> {
+    state.data.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn take_key(state: &AppState) -> std::sync::MutexGuard<'_, Option<[u8; 32]>> {
+    state.key.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------- 加密
+
+fn derive_key(password: &str, salt: &[u8]) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, PBKDF2_ROUNDS, &mut key);
+    key
+}
+
+fn file_key(master: &[u8; 32], salt: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(master);
+    h.update(salt);
+    let out = h.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&out[..32]);
+    key
+}
+
+fn make_nonce(prefix: &[u8; 4], index: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[..4].copy_from_slice(prefix);
+    n[4..].copy_from_slice(&index.to_be_bytes());
+    n
+}
+
+fn chunk_aad(index: u64) -> [u8; 13] {
+    let mut aad = [0u8; 13];
+    aad[..5].copy_from_slice(b"VHUSH");
+    aad[5..].copy_from_slice(&index.to_be_bytes());
+    aad
+}
+
+fn encrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, String> {
+    let mut salt = [0u8; 16];
+    let mut prefix = [0u8; 4];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut prefix);
+    let key = file_key(master, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+
+    let input = File::open(src).map_err(|e| format!("打开失败: {}", e))?;
+    let mut reader = BufReader::with_capacity(CHUNK, input);
+    let target = free_path(dst);
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let output = File::create(&target).map_err(|e| format!("创建失败: {}", e))?;
+    let mut writer = BufWriter::with_capacity(CHUNK, output);
+
+    let mut header = [0u8; HEADER_LEN];
+    header[..8].copy_from_slice(MAGIC);
+    header[8..24].copy_from_slice(&salt);
+    header[24..28].copy_from_slice(&prefix);
+    header[28..32].copy_from_slice(&(CHUNK as u32).to_le_bytes());
+    writer.write_all(&header).map_err(|e| e.to_string())?;
+
+    let mut buf = vec![0u8; CHUNK];
+    let mut index: u64 = 0;
+    loop {
+        let mut filled = 0usize;
+        while filled < CHUNK {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => return Err(format!("读取失败: {}", e)),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        let nonce = make_nonce(&prefix, index);
+        let aad = chunk_aad(index);
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &buf[..filled],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "加密失败".to_string())?;
+        writer.write_all(&ct).map_err(|e| e.to_string())?;
+        index += 1;
+        if filled < CHUNK {
+            break;
+        }
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+fn decrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, String> {
+    let input = File::open(src).map_err(|e| format!("打开失败: {}", e))?;
+    let mut reader = BufReader::with_capacity(CHUNK, input);
+    let mut header = [0u8; HEADER_LEN];
+    reader
+        .read_exact(&mut header)
+        .map_err(|_| "文件已损坏或未加密".to_string())?;
+    if &header[..8] != MAGIC {
+        return Err("不是 VidHush 加密文件".into());
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&header[8..24]);
+    let mut prefix = [0u8; 4];
+    prefix.copy_from_slice(&header[24..28]);
+    let chunk = u32::from_le_bytes([header[28], header[29], header[30], header[31]]) as usize;
+    let chunk = if chunk == 0 || chunk > 64 * 1024 * 1024 {
+        CHUNK
+    } else {
+        chunk
+    };
+
+    let key = file_key(master, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+
+    let target = free_path(dst);
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let output = File::create(&target).map_err(|e| format!("创建失败: {}", e))?;
+    let mut writer = BufWriter::with_capacity(chunk, output);
+
+    let mut buf = vec![0u8; chunk + 16];
+    let mut index: u64 = 0;
+    loop {
+        let mut filled = 0usize;
+        let want = chunk + 16;
+        while filled < want {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => return Err(format!("读取失败: {}", e)),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        if filled < 16 {
+            return Err("加密文件不完整".into());
+        }
+        let nonce = make_nonce(&prefix, index);
+        let aad = chunk_aad(index);
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &buf[..filled],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "解密失败：密码不对或文件被改过".to_string())?;
+        writer.write_all(&pt).map_err(|e| e.to_string())?;
+        index += 1;
+        if filled < want {
+            break;
+        }
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+fn is_encrypted_file(path: &Path) -> bool {
+    let mut buf = [0u8; 8];
+    match File::open(path) {
+        Ok(mut f) => f.read_exact(&mut buf).is_ok() && &buf == MAGIC,
+        Err(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------- 命令
+
+#[tauri::command]
+fn bootstrap(state: State<'_, AppState>) -> Result<Snapshot, String> {
+    let mut data = take(&state);
+    if data.categories.is_empty() {
+        data.categories.push(Category {
+            id: "default".into(),
+            name: "私密".into(),
+        });
+        let _ = save_data(&state.dir, &data);
+    }
+    let mode = if data.settings.mode.is_empty() {
+        "rename".to_string()
+    } else {
+        data.settings.mode.clone()
+    };
+    let player = if data.settings.player.is_empty() {
+        "builtin".to_string()
+    } else {
+        data.settings.player.clone()
+    };
+    let locked = mode == "aes" && take_key(&state).is_none();
+    let settings = PublicSettings {
+        mode,
+        player,
+        vault_dir: data.settings.vault_dir.clone(),
+        has_password: !data.settings.key_hash.is_empty(),
+        locked,
+    };
+    Ok(Snapshot {
+        roots: data.roots.clone(),
+        categories: data.categories.clone(),
+        entries: scan_vault(&data),
+        platform: std::env::consts::OS.to_string(),
+        settings,
+    })
+}
+
+#[tauri::command]
+fn list_videos(state: State<'_, AppState>) -> Result<Vec<VideoFile>, String> {
+    let data = take(&state);
+    Ok(scan_plain_videos(&data))
+}
+
+#[tauri::command]
+fn list_volumes() -> Vec<Volume> {
+    let mut out: Vec<Volume> = Vec::new();
+    out.push(Volume {
+        path: "/storage/emulated/0".into(),
+        label: "内部存储".into(),
+        removable: false,
+    });
+    if let Ok(rd) = fs::read_dir("/storage") {
+        for item in rd.flatten() {
+            let name = item.file_name().to_string_lossy().to_string();
+            if name == "emulated" || name == "self" || name.starts_with('.') {
+                continue;
+            }
+            let p = item.path();
+            if p.is_dir() {
+                out.push(Volume {
+                    path: p.to_string_lossy().to_string(),
+                    label: format!("外部存储 ({})", name),
+                    removable: true,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[tauri::command]
+fn check_access(state: State<'_, AppState>) -> Vec<RootInfo> {
+    let data = take(&state);
+    let mut out: Vec<RootInfo> = Vec::new();
+    for r in scan_dirs(&data) {
+        let p = Path::new(&r);
+        out.push(RootInfo {
+            path: r,
+            exists: p.is_dir(),
+            readable: fs::read_dir(p).is_ok(),
+        });
+    }
+    out
+}
+
+#[tauri::command]
+fn setup_password(state: State<'_, AppState>, password: String) -> Result<(), String> {
+    if password.len() < 4 {
+        return Err("密码至少 4 位".into());
+    }
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    let key = derive_key(&password, &salt);
+    let mut data = take(&state);
+    data.settings.salt = hex(&salt);
+    data.settings.key_hash = hex(&key);
+    data.settings.mode = "aes".into();
+    save_data(&state.dir, &data)?;
+    *take_key(&state) = Some(key);
+    Ok(())
+}
+
+#[tauri::command]
+fn unlock(state: State<'_, AppState>, password: String) -> Result<bool, String> {
+    let data = take(&state);
+    let salt = match unhex(&data.settings.salt) {
+        Some(s) => s,
+        None => return Err("还没有设置密码".into()),
+    };
+    let key = derive_key(&password, &salt);
+    if hex(&key) != data.settings.key_hash {
+        return Ok(false);
+    }
+    *take_key(&state) = Some(key);
+    Ok(true)
+}
+
+#[tauri::command]
+fn lock(state: State<'_, AppState>) -> Result<(), String> {
+    *take_key(&state) = None;
+    Ok(())
+}
+
+#[tauri::command]
+fn update_settings(
+    state: State<'_, AppState>,
+    mode: Option<String>,
+    player: Option<String>,
+    vault_dir: Option<String>,
+) -> Result<(), String> {
+    let mut data = take(&state);
+    if let Some(m) = mode {
+        if m != "rename" && m != "aes" {
+            return Err("不支持的加密方式".into());
+        }
+        if m == "aes" && data.settings.key_hash.is_empty() {
+            return Err("请先设置密码".into());
+        }
+        data.settings.mode = m;
+    }
+    if let Some(p) = player {
+        if p != "builtin" && p != "system" {
+            return Err("不支持的播放器".into());
+        }
+        data.settings.player = p;
+    }
+    if let Some(v) = vault_dir {
+        let t = v.trim().trim_end_matches('/').to_string();
+        if !t.is_empty() && !Path::new(&t).is_dir() {
+            return Err(format!("目录不存在: {}", t));
+        }
+        data.settings.vault_dir = t;
+    }
+    save_data(&state.dir, &data)
+}
+
+#[tauri::command]
+fn set_roots(state: State<'_, AppState>, roots: Vec<String>) -> Result<Snapshot, String> {
+    let mut data = take(&state);
+    let mut clean: Vec<String> = Vec::new();
+    for r in roots {
+        let t = r.trim().trim_end_matches('/').to_string();
+        if !t.is_empty() && !clean.contains(&t) {
+            clean.push(t);
+        }
+    }
+    data.roots = clean;
+    save_data(&state.dir, &data)?;
+    drop(data);
+    bootstrap(state)
+}
+
+#[tauri::command]
+fn hide_videos(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    category: String,
+) -> Result<usize, String> {
+    let mut data = take(&state);
+    let use_aes = data.settings.mode == "aes";
+    let vault_dir = data.settings.vault_dir.clone();
+    let master = *take_key(&state);
+
+    if use_aes && master.is_none() {
+        return Err("请先解锁私密库".into());
+    }
+
+    let mut ok = 0usize;
+    let mut created_dirs: Vec<String> = Vec::new();
+    for raw in paths {
+        let src = PathBuf::from(&raw);
+        let name = match src.file_name() {
+            Some(n) => n.to_string_lossy().to_string(),
+            None => continue,
+        };
+        if !src.is_file() || is_vault_name(&name) {
+            continue;
+        }
+        let origin_dir = src
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let out_dir = if vault_dir.is_empty() {
+            PathBuf::from(&origin_dir)
+        } else {
+            if !created_dirs.contains(&vault_dir) {
+                let _ = fs::create_dir_all(&vault_dir);
+                created_dirs.push(vault_dir.clone());
+            }
+            PathBuf::from(&vault_dir)
+        };
+        let dst = out_dir.join(format!("{}.{}", name, VAULT_EXT));
+
+        let result = if use_aes {
+            match encrypt_file(&src, &dst, master.as_ref().unwrap()) {
+                Ok(target) => {
+                    let _ = fs::remove_file(&src);
+                    Ok(target)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            move_file(&src, &dst)
+        };
+
+        match result {
+            Ok(target) => {
+                data.items.insert(
+                    target.to_string_lossy().to_string(),
+                    ItemMeta {
+                        category: if category.is_empty() {
+                            "default".into()
+                        } else {
+                            category.clone()
+                        },
+                        added_at: now_secs(),
+                        origin_dir,
+                        original_name: name,
+                        encrypted: use_aes,
+                    },
+                );
+                ok += 1;
+            }
+            Err(_) => continue,
+        }
+    }
+    save_data(&state.dir, &data)?;
+    Ok(ok)
+}
+
+#[tauri::command]
+fn unhide_items(state: State<'_, AppState>, paths: Vec<String>) -> Result<usize, String> {
+    let mut data = take(&state);
+    let master = *take_key(&state);
+    let mut ok = 0usize;
+    for raw in paths {
+        let src = PathBuf::from(&raw);
+        let name = match src.file_name() {
+            Some(n) => n.to_string_lossy().to_string(),
+            None => continue,
+        };
+        let restored = match strip_vault(&name) {
+            Some(s) => s.to_string(),
+            None => continue,
+        };
+        let meta = data.items.get(&raw).cloned().unwrap_or_default();
+        let origin = if meta.origin_dir.is_empty() {
+            src.parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default()
+        } else {
+            meta.origin_dir.clone()
+        };
+        let dst = PathBuf::from(&origin).join(&restored);
+        if !src.is_file() {
+            data.items.remove(&raw);
+            continue;
+        }
+        let res = if meta.encrypted || is_encrypted_file(&src) {
+            match master.as_ref() {
+                Some(k) => decrypt_file(&src, &dst, k).map(|p| {
+                    let _ = fs::remove_file(&src);
+                    p
+                }),
+                None => Err("请先解锁".to_string()),
+            }
+        } else {
+            move_file(&src, &dst)
+        };
+        if res.is_ok() {
+            ok += 1;
+            data.items.remove(&raw);
+        }
+    }
+    save_data(&state.dir, &data)?;
+    Ok(ok)
+}
+
+#[tauri::command]
+fn delete_items(state: State<'_, AppState>, paths: Vec<String>) -> Result<usize, String> {
+    let mut data = take(&state);
+    let mut ok = 0usize;
+    for raw in paths {
+        let p = PathBuf::from(&raw);
+        if !p.is_file() {
+            data.items.remove(&raw);
+            continue;
+        }
+        if fs::remove_file(&p).is_ok() {
+            ok += 1;
+            data.items.remove(&raw);
+        }
+    }
+    save_data(&state.dir, &data)?;
+    Ok(ok)
+}
+
+#[tauri::command]
+fn set_item_category(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    category: String,
+) -> Result<(), String> {
+    let mut data = take(&state);
+    for raw in paths {
+        let meta = data.items.entry(raw).or_insert_with(|| ItemMeta {
+            category: category.clone(),
+            added_at: now_secs(),
+            ..Default::default()
+        });
+        meta.category = category.clone();
+    }
+    save_data(&state.dir, &data)
+}
+
+#[tauri::command]
+fn create_category(state: State<'_, AppState>, name: String) -> Result<Category, String> {
+    let mut data = take(&state);
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("分类名不能为空".into());
+    }
+    if data.categories.iter().any(|c| c.name == trimmed) {
+        return Err("同名分类已存在".into());
+    }
+    let cat = Category {
+        id: format!("c{}", now_secs()),
+        name: trimmed.to_string(),
+    };
+    data.categories.push(cat.clone());
+    save_data(&state.dir, &data)?;
+    Ok(cat)
+}
+
+#[tauri::command]
+fn rename_category(state: State<'_, AppState>, id: String, name: String) -> Result<(), String> {
+    let mut data = take(&state);
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("分类名不能为空".into());
+    }
+    for c in data.categories.iter_mut() {
+        if c.id == id {
+            c.name = trimmed.clone();
+        }
+    }
+    save_data(&state.dir, &data)
+}
+
+#[tauri::command]
+fn delete_category(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let mut data = take(&state);
+    if id == "default" {
+        return Err("默认分类不能删除".into());
+    }
+    data.categories.retain(|c| c.id != id);
+    for meta in data.items.values_mut() {
+        if meta.category == id {
+            meta.category = "default".into();
+        }
+    }
+    save_data(&state.dir, &data)
+}
+
+/// 播放前把私密文件变成可播放的临时文件，返回路径
+#[tauri::command]
+fn prepare_play(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let src = PathBuf::from(&path);
+    if !src.is_file() {
+        return Err("文件不存在".into());
+    }
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| "路径无效".to_string())?;
+    let shown = strip_vault(&name).unwrap_or(&name).to_string();
+
+    if is_encrypted_file(&src) {
+        let master = *take_key(&state);
+        let key = master.ok_or_else(|| "请先解锁私密库".to_string())?;
+        let target = state.cache.join(format!("play-{}", shown));
+        return decrypt_file(&src, &target, &key).map(|p| p.to_string_lossy().to_string());
+    }
+
+    if is_vault_name(&name) {
+        let target = free_path(&src.with_file_name(shown));
+        fs::rename(&src, &target).map_err(|e| format!("无法临时还原: {}", e))?;
+        return Ok(target.to_string_lossy().to_string());
+    }
+    Ok(path)
+}
+
+/// 播放结束：重新加密或改名回私密后缀
+#[tauri::command]
+fn finish_play(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let p = PathBuf::from(&path);
+    if !p.is_file() {
+        return Ok(path);
+    }
+    let name = match p.file_name() {
+        Some(n) => n.to_string_lossy().to_string(),
+        None => return Ok(path),
+    };
+    if is_vault_name(&name) {
+        return Ok(path);
+    }
+
+    // 临时解密文件（在 cache 里）
+    if p.starts_with(&state.cache) {
+        let _ = fs::remove_file(&p);
+        return Ok(path);
+    }
+
+    let master = *take_key(&state);
+    let data = take(&state);
+    let use_aes = data.settings.mode == "aes" && master.is_some();
+    if use_aes {
+        let dst = p.with_file_name(format!("{}.{}", name, VAULT_EXT));
+        let k = master.unwrap();
+        let target = encrypt_file(&p, &dst, &k)?;
+        let _ = fs::remove_file(&p);
+        return Ok(target.to_string_lossy().to_string());
+    }
+    let target = free_path(&p.with_file_name(format!("{}.{}", name, VAULT_EXT)));
+    fs::rename(&p, &target).map_err(|e| format!("重新隐藏失败: {}", e))?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let cache = app
+                .path()
+                .app_cache_dir()
+                .unwrap_or_else(|_| dir.join("cache"));
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::create_dir_all(&cache);
+            let data = load_data(&dir);
+            let _ = save_data(&dir, &data);
+            app.manage(AppState {
+                dir,
+                cache,
+                data: Mutex::new(data),
+                key: Mutex::new(None),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            bootstrap,
+            list_videos,
+            list_volumes,
+            check_access,
+            setup_password,
+            unlock,
+            lock,
+            update_settings,
+            set_roots,
+            hide_videos,
+            unhide_items,
+            delete_items,
+            set_item_category,
+            create_category,
+            rename_category,
+            delete_category,
+            prepare_play,
+            finish_play
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
