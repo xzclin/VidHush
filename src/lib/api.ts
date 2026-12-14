@@ -11,6 +11,7 @@ export type Entry = {
   addedAt: number;
   encrypted: boolean;
   originDir: string;
+  demoUrl?: string;
 };
 export type VideoFile = {
   path: string;
@@ -24,6 +25,7 @@ export type Settings = {
   mode: "rename" | "aes";
   player: "builtin" | "system";
   vaultDir: string;
+  playerPkg: string;
   hasPassword: boolean;
   locked: boolean;
 };
@@ -36,34 +38,364 @@ export type Snapshot = {
 };
 export type RootInfo = { path: string; exists: boolean; readable: boolean };
 export type Volume = { path: string; label: string; removable: boolean };
+export type PickedVideo = {
+  uri: string;
+  name: string;
+  size: number;
+  path: string;
+  thumb: string;
+};
+export type BioStatus = { available: boolean; enabled: boolean };
+export type PlayerApp = { package: string; label: string };
+export type StorageInfo = { vaultBytes: number; vaultCount: number; cacheBytes: number };
+
+/** 浏览器里跑（pnpm dev）时用假数据，方便预览界面 */
+const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+const demo = {
+  categories: [
+    { id: "default", name: "私密" },
+    { id: "c1", name: "工作" },
+    { id: "c2", name: "旅行" },
+  ] as Category[],
+  entries: [
+    {
+      path: "/storage/emulated/0/Movies/海边的下午.mov.vhush",
+      name: "海边的下午.mov",
+      ext: "mov",
+      size: 4_368_435,
+      modified: Math.floor(Date.now() / 1000) - 3600,
+      category: "c2",
+      addedAt: Math.floor(Date.now() / 1000) - 3600,
+      encrypted: false,
+      originDir: "/storage/emulated/0/Movies",
+      demoUrl: "/demo/clip-1.mp4",
+    },
+    {
+      path: "/storage/emulated/0/Movies/flower.mp4.vhush",
+      name: "flower.mp4",
+      ext: "mp4",
+      size: 1_136_730,
+      modified: Math.floor(Date.now() / 1000) - 86400,
+      category: "default",
+      addedAt: Math.floor(Date.now() / 1000) - 86400,
+      encrypted: false,
+      originDir: "/storage/emulated/0/Movies",
+      demoUrl: "/demo/clip-3.mp4",
+    },
+    {
+      path: "/storage/emulated/0/VidHush/city-night.mp4.vhush",
+      name: "city-night.mp4",
+      ext: "mp4",
+      size: 2_852_733,
+      modified: Math.floor(Date.now() / 1000) - 172800,
+      category: "c1",
+      addedAt: Math.floor(Date.now() / 1000) - 172800,
+      encrypted: false,
+      originDir: "/storage/emulated/0/Download",
+      demoUrl: "/demo/clip-4.mp4",
+    },
+    {
+      path: "/storage/emulated/0/Movies/meeting-1108.mkv.vhush",
+      name: "meeting-1108.mkv",
+      ext: "mkv",
+      size: 892_338_176,
+      modified: Math.floor(Date.now() / 1000) - 3 * 86400,
+      category: "c1",
+      addedAt: Math.floor(Date.now() / 1000) - 3 * 86400,
+      encrypted: true,
+      originDir: "/storage/emulated/0/Download",
+    },
+    {
+      path: "/storage/emulated/0/Movies/舞蹈练习.mov.vhush",
+      name: "舞蹈练习.mov",
+      ext: "mov",
+      size: 306_184_192,
+      modified: Math.floor(Date.now() / 1000) - 9 * 86400,
+      category: "c2",
+      addedAt: Math.floor(Date.now() / 1000) - 9 * 86400,
+      encrypted: false,
+      originDir: "/storage/emulated/0/Movies",
+      demoUrl: "/demo/clip-1.mp4",
+    },
+    {
+      path: "/storage/emulated/0/VidHush/2026-10-杭州.mkv.vhush",
+      name: "2026-10-杭州.mkv",
+      ext: "mkv",
+      size: 1_507_231_744,
+      modified: Math.floor(Date.now() / 1000) - 14 * 86400,
+      category: "c2",
+      addedAt: Math.floor(Date.now() / 1000) - 14 * 86400,
+      encrypted: true,
+      originDir: "/storage/emulated/0/Movies",
+    },
+  ] as Entry[],
+  videos: [
+    { name: "DJI_0142.MP4", ext: "mp4", size: 734_003_200, day: 0 },
+    { name: "screen-2026-11-30.mp4", ext: "mp4", size: 42_991_616, day: 1 },
+    { name: "旅行片段.mov", ext: "mov", size: 1_073_741_824, day: 2 },
+    { name: "playback.mkv", ext: "mkv", size: 268_435_456, day: 5 },
+  ].map((v, i) => ({
+    path: `/storage/emulated/0/Download/${v.name}`,
+    name: v.name,
+    ext: v.ext,
+    size: v.size,
+    modified: Math.floor(Date.now() / 1000) - v.day * 86400 - i,
+    hidden: false,
+  })) as VideoFile[],
+  mode: "aes" as "rename" | "aes",
+  player: "builtin" as "builtin" | "system",
+  vaultDir: "/storage/emulated/0/VidHush",
+  hasPassword: true,
+  roots: ["/storage/emulated/0/Movies", "/storage/emulated/0/Download"],
+};
+
+const wait = (ms = 120) => new Promise((r) => setTimeout(r, ms));
+
+function demoSettings(): Settings {
+  return {
+    mode: demo.mode,
+    player: demo.player,
+    vaultDir: demo.vaultDir,
+    playerPkg: "",
+    hasPassword: demo.hasPassword,
+    locked: false,
+  };
+}
+
+
+const hexToBase64 = (hex: string): string => {
+  const bytes = hex.match(/../g) ?? [];
+  return btoa(String.fromCharCode(...bytes.map((h) => parseInt(h, 16))));
+};
+
+const base64ToHex = (b64: string): string => {
+  let out = "";
+  const raw = atob(b64);
+  for (let i = 0; i < raw.length; i++) {
+    out += raw.charCodeAt(i).toString(16).padStart(2, "0");
+  }
+  return out;
+};
 
 export const api = {
-  bootstrap: () => invoke<Snapshot>("bootstrap"),
-  listVideos: () => invoke<VideoFile[]>("list_videos"),
-  listVolumes: () => invoke<Volume[]>("list_volumes"),
-  hide: (paths: string[], category: string) =>
-    invoke<number>("hide_videos", { paths, category }),
-  unhide: (paths: string[]) => invoke<number>("unhide_items", { paths }),
-  remove: (paths: string[]) => invoke<number>("delete_items", { paths }),
-  setCategory: (paths: string[], category: string) =>
-    invoke<void>("set_item_category", { paths, category }),
-  createCategory: (name: string) => invoke<Category>("create_category", { name }),
-  renameCategory: (id: string, name: string) =>
-    invoke<void>("rename_category", { id, name }),
-  deleteCategory: (id: string) => invoke<void>("delete_category", { id }),
-  setRoots: (roots: string[]) => invoke<Snapshot>("set_roots", { roots }),
-  checkAccess: () => invoke<RootInfo[]>("check_access"),
-  preparePlay: (path: string) => invoke<string>("prepare_play", { path }),
-  finishPlay: (path: string) => invoke<string>("finish_play", { path }),
-  setupPassword: (password: string) => invoke<void>("setup_password", { password }),
-  unlock: (password: string) => invoke<boolean>("unlock", { password }),
-  lock: () => invoke<void>("lock"),
-  updateSettings: (patch: {
+  bootstrap: async (): Promise<Snapshot> => {
+    if (!inTauri) {
+      await wait();
+      return {
+        roots: demo.roots,
+        categories: demo.categories,
+        entries: demo.entries,
+        platform: "browser",
+        settings: demoSettings(),
+      };
+    }
+    return invoke<Snapshot>("bootstrap");
+  },
+  pickVideos: async (): Promise<PickedVideo[]> => {
+    if (!inTauri) {
+      await wait(80);
+      return demo.videos.slice(0, 3).map((v) => ({
+        uri: v.path,
+        name: v.name,
+        size: v.size,
+        path: v.path,
+        thumb: "",
+      }));
+    }
+    const res = await invoke<{ items: PickedVideo[] }>("plugin:picker|pickVideos");
+    return res?.items ?? [];
+  },
+  listPlayers: async (): Promise<PlayerApp[]> => {
+    if (!inTauri) {
+      return [
+        { package: "com.mxtech.videoplayer.ad", label: "MX 播放器" },
+        { package: "org.videolan.vlc", label: "VLC for Android" },
+        { package: "com.miui.videoplayer", label: "小米视频" },
+      ];
+    }
+    const res = await invoke<{ items: PlayerApp[] }>("plugin:picker|listPlayers");
+    return res?.items ?? [];
+  },
+  openWithPlayer: async (path: string, pkg: string): Promise<void> => {
+    if (!inTauri) return;
+    return invoke<void>("plugin:picker|openWithPlayer", { path, pkg });
+  },
+  listVideos: async (): Promise<VideoFile[]> => {
+    if (!inTauri) {
+      await wait();
+      return demo.videos;
+    }
+    return invoke<VideoFile[]>("list_videos");
+  },
+  listVolumes: async (): Promise<Volume[]> => {
+    if (!inTauri) {
+      return [
+        { path: "/storage/emulated/0", label: "内部存储", removable: false },
+        { path: "/storage/1A2B-3C4D", label: "SD 卡", removable: true },
+      ];
+    }
+    return invoke<Volume[]>("list_volumes");
+  },
+  hide: async (paths: string[], category: string): Promise<number> => {
+    if (!inTauri) {
+      demo.entries = [
+        ...demo.videos
+          .filter((v) => paths.includes(v.path))
+          .map((v) => ({
+            path: `${v.path}.vhush`,
+            name: v.name,
+            ext: v.ext,
+            size: v.size,
+            modified: v.modified,
+            category,
+            addedAt: Math.floor(Date.now() / 1000),
+            encrypted: demo.mode === "aes",
+            originDir: "/storage/emulated/0/Download",
+          })),
+        ...demo.entries,
+      ];
+      demo.videos = demo.videos.filter((v) => !paths.includes(v.path));
+      return paths.length;
+    }
+    return invoke<number>("hide_videos", { paths, category });
+  },
+  unhide: async (paths: string[]): Promise<number> => {
+    if (!inTauri) {
+      demo.entries = demo.entries.filter((e) => !paths.includes(e.path));
+      return paths.length;
+    }
+    return invoke<number>("unhide_items", { paths });
+  },
+  remove: async (paths: string[]): Promise<number> => {
+    if (!inTauri) {
+      demo.entries = demo.entries.filter((e) => !paths.includes(e.path));
+      return paths.length;
+    }
+    return invoke<number>("delete_items", { paths });
+  },
+  setCategory: async (paths: string[], category: string): Promise<void> => {
+    if (!inTauri) {
+      demo.entries = demo.entries.map((e) =>
+        paths.includes(e.path) ? { ...e, category } : e,
+      );
+      return;
+    }
+    return invoke<void>("set_item_category", { paths, category });
+  },
+  createCategory: async (name: string): Promise<Category> => {
+    if (!inTauri) {
+      const c = { id: `c${Date.now()}`, name };
+      demo.categories = [...demo.categories, c];
+      return c;
+    }
+    return invoke<Category>("create_category", { name });
+  },
+  renameCategory: async (id: string, name: string): Promise<void> => {
+    if (!inTauri) {
+      demo.categories = demo.categories.map((c) => (c.id === id ? { ...c, name } : c));
+      return;
+    }
+    return invoke<void>("rename_category", { id, name });
+  },
+  deleteCategory: async (id: string): Promise<void> => {
+    if (!inTauri) {
+      demo.categories = demo.categories.filter((c) => c.id !== id);
+      return;
+    }
+    return invoke<void>("delete_category", { id });
+  },
+  setRoots: async (roots: string[]): Promise<Snapshot> => {
+    if (!inTauri) {
+      demo.roots = roots;
+      return {
+        roots,
+        categories: demo.categories,
+        entries: demo.entries,
+        platform: "browser",
+        settings: demoSettings(),
+      };
+    }
+    return invoke<Snapshot>("set_roots", { roots });
+  },
+  checkAccess: async (): Promise<RootInfo[]> => {
+    if (!inTauri) {
+      return demo.roots.map((path) => ({ path, exists: true, readable: true }));
+    }
+    return invoke<RootInfo[]>("check_access");
+  },
+  preparePlay: async (path: string): Promise<string> => {
+    if (!inTauri) return path;
+    return invoke<string>("prepare_play", { path });
+  },
+  finishPlay: async (path: string): Promise<string> => {
+    if (!inTauri) return path;
+    return invoke<string>("finish_play", { path });
+  },
+  setupPassword: async (password: string): Promise<void> => {
+    if (!inTauri) {
+      demo.hasPassword = true;
+      return;
+    }
+    return invoke<void>("setup_password", { password });
+  },
+  unlock: async (password: string): Promise<boolean> => {
+    if (!inTauri) return password.length >= 4;
+    return invoke<boolean>("unlock", { password });
+  },
+  storageInfo: async (): Promise<StorageInfo> => {
+    if (!inTauri) {
+      return {
+        vaultBytes: demo.entries.reduce((a, b) => a + b.size, 0),
+        vaultCount: demo.entries.length,
+        cacheBytes: 0,
+      };
+    }
+    return invoke<StorageInfo>("storage_info");
+  },
+  clearCache: async (): Promise<number> => {
+    if (!inTauri) return 0;
+    return invoke<number>("clear_cache");
+  },
+  bioStatus: async (): Promise<BioStatus> => {
+    if (!inTauri) return { available: false, enabled: false };
+    return invoke<BioStatus>("plugin:biometric|status");
+  },
+  bioEnable: async (secretHex: string): Promise<void> => {
+    if (!inTauri) return;
+    return invoke<void>("plugin:biometric|enable", { secret: hexToBase64(secretHex) });
+  },
+  bioUnlock: async (): Promise<string> => {
+    if (!inTauri) throw new Error("浏览器不支持");
+    const res = await invoke<{ secret: string }>("plugin:biometric|unlock");
+    return base64ToHex(res.secret);
+  },
+  bioDisable: async (): Promise<void> => {
+    if (!inTauri) return;
+    return invoke<void>("plugin:biometric|disable");
+  },
+  exportKey: async (): Promise<string> => invoke<string>("export_key"),
+  unlockWithKey: async (keyHex: string): Promise<boolean> =>
+    invoke<boolean>("unlock_with_key", { keyHex }),
+  lock: async (): Promise<void> => {
+    if (!inTauri) return;
+    return invoke<void>("lock");
+  },
+  updateSettings: async (patch: {
     mode?: string;
     player?: string;
     vaultDir?: string;
-  }) => invoke<void>("update_settings", patch),
-  src: (path: string) => convertFileSrc(path),
+    playerPkg?: string;
+  }): Promise<void> => {
+    if (!inTauri) {
+      if (patch.mode) demo.mode = patch.mode as "rename" | "aes";
+      if (patch.player) demo.player = patch.player as "builtin" | "system";
+      if (patch.vaultDir !== undefined) demo.vaultDir = patch.vaultDir;
+      return;
+    }
+    return invoke<void>("update_settings", patch);
+  },
+  src: (path: string) => (inTauri ? convertFileSrc(path) : path),
 };
 
 export function formatSize(bytes: number): string {
@@ -75,7 +407,7 @@ export function formatSize(bytes: number): string {
     v /= 1024;
     i++;
   }
-  return `${v >= 10 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
 }
 
 export function formatTime(secs: number): string {
@@ -83,8 +415,9 @@ export function formatTime(secs: number): string {
   const d = new Date(secs * 1000);
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
-  if (d.toDateString() === now.toDateString()) {
-    return `今天 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  }
+  const diff = (Date.now() - secs * 1000) / 86400000;
+  if (diff < 1 && d.getDate() === now.getDate()) return `今天 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (diff < 2) return "昨天";
+  if (diff < 7) return `${Math.floor(diff)} 天前`;
   return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
 }

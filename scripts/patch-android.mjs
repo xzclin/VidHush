@@ -47,6 +47,65 @@ if (!manifest.includes("MANAGE_EXTERNAL_STORAGE")) {
   console.log("[patch] 清单已有权限，跳过");
 }
 
+// ---------- 生物识别依赖 ----------
+const appGradle = path.join(GEN, "app/build.gradle.kts");
+if (fs.existsSync(appGradle)) {
+  let gradle = fs.readFileSync(appGradle, "utf8");
+  if (!gradle.includes("androidx.biometric")) {
+    gradle = gradle.replace(
+      /dependencies\s*\{/,
+      (m) => `${m}\n    implementation("androidx.biometric:biometric:1.1.0")`,
+    );
+    fs.writeFileSync(appGradle, gradle);
+    console.log("[patch] 已添加 androidx.biometric 依赖");
+  }
+}
+
+// ---------- FileProvider + queries（调用系统播放器用） ----------
+if (!manifest.includes("file_provider_paths") && !manifest.includes("androidx.core.content.FileProvider")) {
+  const provider = `
+    <!-- VIDHUSH_PATCH: 给外部播放器共享文件的 FileProvider -->
+    <provider
+      android:name="androidx.core.content.FileProvider"
+      android:authorities="\${applicationId}.fileprovider"
+      android:exported="false"
+      android:grantUriPermissions="true">
+      <meta-data
+        android:name="android.support.FILE_PROVIDER_PATHS"
+        android:resource="@xml/file_provider_paths" />
+    </provider>
+`;
+  manifest = manifest.replace(/<\/application>/, `${provider}</application>`);
+  if (!manifest.includes("<queries>")) {
+    const queries = `
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="video/*" />
+        </intent>
+    </queries>
+`;
+    manifest = manifest.replace(/(<application)/, `${queries}$1`);
+  }
+  fs.writeFileSync(manifestPath, manifest);
+  console.log("[patch] 已加 FileProvider / queries");
+}
+
+const resXmlDir = path.join(path.dirname(manifestPath), "res", "xml");
+fs.mkdirSync(resXmlDir, { recursive: true });
+fs.writeFileSync(
+  path.join(resXmlDir, "file_provider_paths.xml"),
+  `<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-path name="external" path="." />
+    <external-files-path name="ext_files" path="." />
+    <files-path name="files" path="." />
+    <cache-path name="cache" path="." />
+</paths>
+`,
+);
+console.log("[patch] 已写入 file_provider_paths.xml");
+
 // ---------- MainActivity ----------
 const activityPath = files.find((f) => f.endsWith("MainActivity.kt"));
 if (!activityPath) {
@@ -128,5 +187,22 @@ for (const f of gradleFiles) {
   if (changed) {
     fs.writeFileSync(f, text);
     console.log("[patch] 已加 Gradle 镜像:", path.basename(f));
+  }
+}
+
+// ---------- 复制原生插件（android/*.kt） ----------
+const ktDir = path.resolve("android");
+const activityFile = files.find((f) => f.endsWith("MainActivity.kt"));
+if (fs.existsSync(ktDir) && activityFile) {
+  const targetDir = path.dirname(activityFile);
+  const activityText = fs.readFileSync(activityFile, "utf8");
+  const pkg = (activityText.match(/^package\s+([\w.]+)/m) || [])[1] || "com.vidhush.app";
+  for (const name of fs.readdirSync(ktDir)) {
+    if (!name.endsWith(".kt")) continue;
+    const src = path.join(ktDir, name);
+    let kt = fs.readFileSync(src, "utf8").replace(/^package\s+[\w.]+/m, `package ${pkg}`);
+    const target = path.join(targetDir, name);
+    fs.writeFileSync(target, kt);
+    console.log("[patch] 已写入原生插件:", target);
   }
 }

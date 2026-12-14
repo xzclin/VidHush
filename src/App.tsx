@@ -1,228 +1,217 @@
-import { For, Show, createMemo, createSignal, onMount } from "solid-js";
+import { For, Show, createMemo, createResource, createSignal, onMount } from "solid-js";
 import {
   api,
   formatSize,
   formatTime,
   type Entry,
-  type RootInfo,
+  type PickedVideo,
   type Snapshot,
-  type VideoFile,
-  type Volume,
 } from "./lib/api";
+import { captureFrame, fallbackGradient, getThumb } from "./lib/thumbs";
+import {
+  IconBack,
+  IconCheck,
+  IconChevron,
+  IconGrid,
+  IconKey,
+  IconList,
+  IconLock,
+  IconMore,
+  IconPlay,
+  IconPlus,
+  IconRows,
+  IconSettings,
+  IconShield,
+  IconTrash,
+  IconUnlock,
+  IconX,
+} from "./icons";
 import { SettingsPage } from "./Settings";
 import { LockScreen } from "./Lock";
+import Player from "./Player";
 
-type Tab = "vault" | "add" | "settings";
-
+type Screen = "vault" | "picker" | "settings";
+type View = "list" | "grid";
 const ALL = "__all__";
-const PAGE = 120;
 
 export default function App() {
   const [snap, setSnap] = createSignal<Snapshot | null>(null);
-  const [tab, setTab] = createSignal<Tab>("vault");
-  const [videos, setVideos] = createSignal<VideoFile[]>([]);
+  const [screen, setScreen] = createSignal<Screen>("vault");
+  const [pickedVideos, setPickedVideos] = createSignal<PickedVideo[]>([]);
   const [filter, setFilter] = createSignal(ALL);
-  const [selected, setSelected] = createSignal<Set<string>>(new Set<string>());
+  const [picked, setPicked] = createSignal<Set<string>>(new Set());
   const [targetCat, setTargetCat] = createSignal("default");
-  const [player, setPlayer] = createSignal<{
-    entry: Entry;
-    playPath: string;
-    src: string;
-  } | null>(null);
-  const [busy, setBusy] = createSignal(false);
+  const [sheet, setSheet] = createSignal<Entry | null>(null);
+  const [playing, setPlaying] = createSignal<{ entry: Entry; path: string } | null>(null);
   const [toast, setToast] = createSignal("");
-  const [access, setAccess] = createSignal<RootInfo[]>([]);
-  const [volumes, setVolumes] = createSignal<Volume[]>([]);
   const [loading, setLoading] = createSignal(true);
   const [unlocked, setUnlocked] = createSignal(false);
-  const [limit, setLimit] = createSignal(PAGE);
+  const [dismissed, setDismissed] = createSignal(false);
+  const [noAccess, setNoAccess] = createSignal(false);
+  const [view, setView] = createSignal<View>(
+    (localStorage.getItem("vh-view") as View) || "list",
+  );
 
   let toastTimer: number | undefined;
-  const say = (msg: string) => {
-    setToast(msg);
+  const say = (m: string) => {
+    setToast(m);
     if (toastTimer) window.clearTimeout(toastTimer);
-    toastTimer = window.setTimeout(() => setToast(""), 2200);
+    toastTimer = window.setTimeout(() => setToast(""), 2000);
   };
+
+  function toggleView() {
+    const next = view() === "list" ? "grid" : "list";
+    setView(next);
+    localStorage.setItem("vh-view", next);
+  }
 
   async function refresh() {
     try {
       const s = await api.bootstrap();
       setSnap(s);
-      const cats = s.categories;
-      if (!cats.some((c) => c.id === targetCat())) {
-        setTargetCat(cats[0]?.id ?? "default");
+      if (!s.categories.some((c) => c.id === targetCat())) {
+        setTargetCat(s.categories[0]?.id ?? "default");
       }
     } catch (e) {
-      say(`读取失败：${String(e)}`);
+      say(String(e));
     }
     try {
-      setAccess(await api.checkAccess());
+      const a = await api.checkAccess();
+      setNoAccess(a.length > 0 && a.every((r) => !r.readable));
     } catch {
-      setAccess([]);
+      setNoAccess(false);
     }
     setLoading(false);
   }
 
-  async function loadVideos() {
-    try {
-      setVideos(await api.listVideos());
-    } catch (e) {
-      say(`扫描失败：${String(e)}`);
-    }
-  }
-
-  onMount(() => {
-    void refresh();
-    void api.listVolumes().then(setVolumes).catch(() => {});
-  });
-
-  // 系统播放器：回到前台后重新隐藏
-  const watchSystemPlayer = (path: string) => {
-    const onVisible = () => {
-      if (document.visibilityState !== "visible") return;
-      document.removeEventListener("visibilitychange", onVisible);
-      void api.finishPlay(path).then(refresh).catch(() => {});
-    };
-    document.addEventListener("visibilitychange", onVisible);
-  };
+  onMount(() => void refresh());
 
   const entries = () => snap()?.entries ?? [];
   const categories = () => snap()?.categories ?? [];
-  const settings = () => snap()?.settings;
-
-  const counts = createMemo(() => {
-    const m: Record<string, number> = {};
-    for (const e of entries()) m[e.category] = (m[e.category] ?? 0) + 1;
-    return m;
-  });
+  const locked = () => !!snap()?.settings.locked && !unlocked();
 
   const visible = createMemo(() => {
     const f = filter();
     return f === ALL ? entries() : entries().filter((e) => e.category === f);
   });
 
-  const shown = createMemo(() => visible().slice(0, limit()));
+  function openPicker() {
+    setPicked(new Set<string>());
+    setPickedVideos([]);
+    setScreen("picker");
+  }
 
-  const noAccess = createMemo(() => {
-    const a = access();
-    return a.length > 0 && a.every((r) => !r.readable);
-  });
+  async function pickFromSystem() {
+    try {
+      const items = await api.pickVideos();
+      const usable = items.filter((i) => i.path);
+      setPickedVideos(usable);
+      setPicked(new Set(usable.map((i) => i.path)));
+      if (items.length && !usable.length) {
+        say("这些视频在云端，取不到本地路径");
+      }
+    } catch (e) {
+      say(String(e));
+    }
+  }
 
-  const toggle = (path: string) => {
-    const next = new Set(selected());
-    if (next.has(path)) next.delete(path);
-    else next.add(path);
-    setSelected(next);
-  };
-
-  const selectAll = (list: { path: string }[]) => {
-    if (selected().size === list.length && list.length > 0) setSelected(new Set<string>());
-    else setSelected(new Set(list.map((x) => x.path)));
-  };
-
-  async function openPlayer(e: Entry) {
+  async function play(e: Entry) {
+    setSheet(null);
     try {
       const temp = await api.preparePlay(e.path);
-      if (settings()?.player === "system") {
+      const st = snap()?.settings;
+      if (st?.player === "system") {
         try {
-          const { openPath } = await import("@tauri-apps/plugin-opener");
-          watchSystemPlayer(temp);
-          await openPath(temp);
+          await api.openWithPlayer(temp, st.playerPkg || "");
+          const onVisible = () => {
+            if (document.visibilityState !== "visible") return;
+            document.removeEventListener("visibilitychange", onVisible);
+            void api.finishPlay(temp).then(refresh).catch(() => {});
+          };
+          document.addEventListener("visibilitychange", onVisible);
           return;
         } catch {
-          say("系统播放器不可用，改用内置播放");
+          say("系统播放器打不开，改用内置播放");
         }
       }
-      setPlayer({ entry: e, playPath: temp, src: api.src(temp) });
+      setPlaying({ entry: e, path: temp });
     } catch (err) {
       say(String(err));
     }
   }
 
   async function closePlayer() {
-    const p = player();
-    setPlayer(null);
+    const p = playing();
+    setPlaying(null);
     if (!p) return;
     try {
-      await api.finishPlay(p.playPath);
-    } catch (err) {
-      say(String(err));
+      await api.finishPlay(p.path);
+    } catch {
+      /* ignore */
     }
     await refresh();
   }
 
-  async function doUnhide() {
-    if (!selected().size) return;
-    setBusy(true);
+  async function unhide(e: Entry) {
+    setSheet(null);
     try {
-      const n = await api.unhide(Array.from(selected()));
-      setSelected(new Set<string>());
+      await api.unhide([e.path]);
       await refresh();
-      say(`已解除私密 ${n} 个`);
-    } catch (e) {
-      say(String(e));
+      say("已解除私密");
+    } catch (err) {
+      say(String(err));
     }
-    setBusy(false);
   }
 
-  async function doDelete() {
-    const n0 = selected().size;
-    if (!n0) return;
-    if (!window.confirm(`确定永久删除选中的 ${n0} 个文件？不可恢复。`)) return;
-    setBusy(true);
+  async function remove(e: Entry) {
+    setSheet(null);
+    if (!window.confirm(`永久删除「${e.name}」？`)) return;
     try {
-      const n = await api.remove(Array.from(selected()));
-      setSelected(new Set<string>());
+      await api.remove([e.path]);
       await refresh();
-      say(`已删除 ${n} 个`);
-    } catch (e) {
-      say(String(e));
+      say("已删除");
+    } catch (err) {
+      say(String(err));
     }
-    setBusy(false);
+  }
+
+  async function moveTo(e: Entry, cat: string) {
+    setSheet(null);
+    try {
+      await api.setCategory([e.path], cat);
+      await refresh();
+      say("已移动");
+    } catch (err) {
+      say(String(err));
+    }
   }
 
   async function doHide() {
-    if (!selected().size) return;
-    setBusy(true);
+    if (!picked().size) return;
     try {
-      const n = await api.hide(Array.from(selected()), targetCat());
-      setSelected(new Set<string>());
-      await loadVideos();
+      const n = await api.hide(Array.from(picked()), targetCat());
+      setPicked(new Set<string>());
+      setPickedVideos([]);
       await refresh();
-      say(`已私密 ${n} 个`);
-      setTab("vault");
-    } catch (e) {
-      say(String(e));
+      setScreen("vault");
+      say(`已隐藏 ${n} 个`);
+    } catch (err) {
+      say(String(err));
     }
-    setBusy(false);
   }
 
-  async function moveCategory(cat: string) {
-    if (!selected().size) return;
-    setBusy(true);
-    try {
-      await api.setCategory(Array.from(selected()), cat);
-      setSelected(new Set<string>());
-      await refresh();
-      say("已移动分类");
-    } catch (e) {
-      say(String(e));
-    }
-    setBusy(false);
-  }
-
-  function switchTab(t: Tab) {
-    setTab(t);
-    setSelected(new Set<string>());
-    setLimit(PAGE);
-    if (t === "add") void loadVideos();
+  function togglePick(path: string) {
+    const next = new Set(picked());
+    if (next.has(path)) next.delete(path);
+    else next.add(path);
+    setPicked(next);
   }
 
   return (
-    <div class="flex h-full flex-col pt-[env(safe-area-inset-top)]">
-      <Show when={!loading()} fallback={<Center>正在读取私密库…</Center>}>
+    <div class="flex h-full flex-col bg-[#08090a] pt-[env(safe-area-inset-top)] text-white/90">
+      <Show when={!loading()} fallback={<Center>正在读取…</Center>}>
         <Show
-          when={!(settings()?.locked && !unlocked())}
+          when={!locked()}
           fallback={
             <LockScreen
               say={say}
@@ -233,290 +222,286 @@ export default function App() {
             />
           }
         >
-          <header class="flex items-center gap-2 px-4 pb-2 pt-3">
-            <div class="grid h-7 w-7 place-items-center rounded-lg bg-gradient-to-br from-indigo-500 to-sky-500 text-[13px]">
-              🔒
-            </div>
-            <h1 class="text-[17px] font-bold tracking-wide">VidHush</h1>
-            <div class="flex-1" />
-            <Show when={settings()?.mode === "aes"}>
-              <button
-                class="rounded-full border border-white/10 px-3 py-1.5 text-xs text-slate-300"
-                onClick={async () => {
-                  await api.lock().catch(() => {});
-                  setUnlocked(false);
-                  void refresh();
-                }}
-              >
-                🔐 锁定
+          <Show when={noAccess() && !dismissed()}>
+            <div class="mx-4 mt-3 flex items-start gap-3 rounded-2xl border border-amber-300/15 bg-amber-300/[0.06] px-4 py-3">
+              <div class="mt-0.5 text-amber-200/70">
+                <IconShield size={16} />
+              </div>
+              <div class="flex-1 text-[12.5px] leading-relaxed text-amber-100/60">
+                没有「所有文件访问权限」，读不到视频目录。到 系统设置 → 应用 → VidHush →
+                权限里开启后刷新。
+              </div>
+              <button class="text-white/30" onClick={() => setDismissed(true)}>
+                <IconX size={14} />
               </button>
-            </Show>
-            <button
-              class="rounded-full border border-white/10 px-3 py-1.5 text-xs text-slate-300"
-              onClick={() => void refresh()}
-            >
-              刷新
-            </button>
-          </header>
-
-          <Show when={noAccess()}>
-            <div class="mx-4 mb-2 rounded-xl border border-rose-400/25 bg-rose-500/10 p-3 text-[12.5px] leading-relaxed text-rose-200">
-              还没有「所有文件访问权限」。请到 系统设置 → 应用 → VidHush → 权限 →
-              所有文件访问权限 开启后点刷新。
             </div>
           </Show>
 
-          <main class="flex-1 overflow-y-auto overscroll-contain pb-28">
-            <Show when={tab() === "vault"}>
-              <div class="flex gap-2 overflow-x-auto px-4 py-2 [scrollbar-width:none]">
-                <Chip active={filter() === ALL} onClick={() => setFilter(ALL)}>
-                  全部 {entries().length}
-                </Chip>
-                <For each={categories()}>
-                  {(c) => (
-                    <Chip active={filter() === c.id} onClick={() => setFilter(c.id)}>
-                      {c.name} {counts()[c.id] ?? 0}
-                    </Chip>
-                  )}
-                </For>
+          <Show when={screen() === "vault"}>
+            <header class="shrink-0 px-5 pb-3 pt-4">
+              <div class="flex items-start justify-between">
+                <div>
+                  <div class="text-[10.5px] font-medium tracking-[0.22em] text-white/25">
+                    VIDHUSH
+                  </div>
+                  <h1 class="mt-1.5 text-[27px] font-semibold leading-none tracking-tight text-white/95">
+                    私密库
+                  </h1>
+                </div>
+                <div class="flex items-center gap-1 pt-1">
+                  <button
+                    class="grid h-9 w-9 place-items-center rounded-full text-white/40"
+                    onClick={toggleView}
+                  >
+                    <Show when={view() === "list"} fallback={<IconRows size={18} />}>
+                      <IconGrid size={18} />
+                    </Show>
+                  </button>
+                  <button
+                    class="grid h-9 w-9 place-items-center rounded-full border border-white/10 text-white/70"
+                    onClick={openPicker}
+                  >
+                    <IconPlus size={17} />
+                  </button>
+                  <button
+                    class="grid h-9 w-9 place-items-center rounded-full text-white/40"
+                    onClick={() => setScreen("settings")}
+                  >
+                    <IconSettings size={19} />
+                  </button>
+                </div>
               </div>
+              <div class="mt-3 text-[12px] text-white/25">{entries().length} 个已隐藏</div>
+            </header>
 
+            <div class="flex shrink-0 gap-6 overflow-x-auto border-b border-white/[0.06] px-5">
+              <Tab active={filter() === ALL} onClick={() => setFilter(ALL)}>
+                全部
+              </Tab>
+              <For each={categories()}>
+                {(c) => (
+                  <Tab active={filter() === c.id} onClick={() => setFilter(c.id)}>
+                    {c.name}
+                  </Tab>
+                )}
+              </For>
+            </div>
+
+            <main class="min-h-0 flex-1 overflow-y-auto">
               <Show
                 when={visible().length > 0}
                 fallback={
-                  <div class="px-8 py-20 text-center text-[13.5px] leading-8 text-slate-500">
-                    <div class="mb-2 text-4xl opacity-40">🗄️</div>
-                    这里还没有私密视频
-                    <br />
-                    去「添加」里把视频藏进来
+                  <div class="flex h-full flex-col items-center justify-center gap-3 px-10 text-center">
+                    <div class="text-white/15">
+                      <IconLock size={34} stroke={1.2} />
+                    </div>
+                    <div class="text-[14px] text-white/40">还没有私密视频</div>
+                    <button
+                      class="mt-1 rounded-full border border-white/10 px-4 py-2 text-[13px] text-white/70"
+                      onClick={openPicker}
+                    >
+                      选择视频隐藏
+                    </button>
                   </div>
                 }
               >
-                <div class="flex items-center px-4 pb-2 pt-1 text-[11px] tracking-widest text-slate-500">
-                  <span>私密视频 · {visible().length}</span>
-                  <div class="flex-1" />
-                  <button
-                    class="text-[11px] text-indigo-300"
-                    onClick={() => selectAll(visible())}
-                  >
-                    {selected().size === visible().length ? "取消全选" : "全选"}
-                  </button>
-                </div>
-
-                <div class="overflow-hidden rounded-2xl border border-white/5 bg-[#12151d] mx-3">
-                  <For each={shown()}>
-                    {(e) => (
-                      <div class="flex items-center gap-3 border-b border-white/5 px-3 py-2.5 last:border-0 active:bg-white/5">
-                        <button
-                          class="grid h-[22px] w-[22px] shrink-0 place-items-center rounded-full border text-[11px]"
-                          classList={{
-                            "border-indigo-500 bg-indigo-500 text-white": selected().has(e.path),
-                            "border-white/15 text-transparent": !selected().has(e.path),
-                          }}
-                          onClick={() => toggle(e.path)}
-                        >
-                          ✓
-                        </button>
-                        <button
-                          class="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-white/5 text-[15px] text-slate-400"
-                          onClick={() => void openPlayer(e)}
-                        >
-                          {e.encrypted ? "🔐" : "▶"}
-                        </button>
-                        <button class="min-w-0 flex-1 text-left" onClick={() => void openPlayer(e)}>
-                          <div class="truncate text-[14px] font-medium">{e.name}</div>
-                          <div class="mt-1 flex items-center gap-2 text-[11.5px] text-slate-500">
-                            <span class="rounded bg-emerald-400/10 px-1.5 py-0.5 text-emerald-300">
-                              {e.ext || "video"}
-                            </span>
-                            <span>{formatSize(e.size)}</span>
-                            <span>{formatTime(e.addedAt || e.modified)}</span>
-                          </div>
-                        </button>
-                      </div>
-                    )}
-                  </For>
-                </div>
-
-                <Show when={visible().length > limit()}>
-                  <button
-                    class="mx-3 mt-3 w-[calc(100%-1.5rem)] rounded-xl border border-white/10 py-3 text-[13px] text-slate-300"
-                    onClick={() => setLimit(limit() + PAGE)}
-                  >
-                    加载更多（还剩 {visible().length - limit()}）
-                  </button>
+                <Show
+                  when={view() === "grid"}
+                  fallback={
+                    <div class="pt-1">
+                      <For each={visible()}>
+                        {(e) => (
+                          <ListRow
+                            entry={e}
+                            onPlay={() => void play(e)}
+                            onMore={() => setSheet(e)}
+                          />
+                        )}
+                      </For>
+                    </div>
+                  }
+                >
+                  <div class="grid grid-cols-2 gap-x-3 gap-y-4 px-4 pb-4 pt-4">
+                    <For each={visible()}>
+                      {(e) => (
+                        <GridCard
+                          entry={e}
+                          onPlay={() => void play(e)}
+                          onMore={() => setSheet(e)}
+                        />
+                      )}
+                    </For>
+                  </div>
                 </Show>
+                <div class="h-6" />
               </Show>
-            </Show>
+            </main>
+          </Show>
 
-            <Show when={tab() === "add"}>
-              <div class="flex items-center px-4 pb-2 pt-3 text-[11px] tracking-widest text-slate-500">
-                <span>可隐藏的普通视频 · {videos().length}</span>
-                <div class="flex-1" />
-                <button class="text-[11px] text-indigo-300" onClick={() => selectAll(videos())}>
-                  {selected().size === videos().length && videos().length > 0
-                    ? "取消全选"
-                    : "全选"}
+          <Show when={screen() === "picker"}>
+            <SubHeader
+              title="选择视频"
+              onBack={() => setScreen("vault")}
+              action={
+                <button
+                  class="rounded-full bg-white px-4 py-1.5 text-[13px] font-semibold text-black disabled:opacity-25"
+                  disabled={!picked().size}
+                  onClick={() => void doHide()}
+                >
+                  隐藏{picked().size ? ` ${picked().size}` : ""}
                 </button>
-              </div>
+              }
+            />
+            <div class="flex shrink-0 items-center gap-3 border-b border-white/[0.06] px-5 pb-3">
+              <select
+                class="rounded-full border border-white/10 bg-transparent px-3 py-1.5 text-[12px] text-white/60"
+                value={targetCat()}
+                onChange={(ev) => setTargetCat(ev.currentTarget.value)}
+              >
+                <For each={categories()}>{(c) => <option value={c.id}>{c.name}</option>}</For>
+              </select>
+              <div class="text-[12px] text-white/25">隐藏后归入该分类</div>
+            </div>
+            <main class="min-h-0 flex-1 overflow-y-auto">
               <Show
-                when={videos().length > 0}
+                when={pickedVideos().length > 0}
                 fallback={
-                  <div class="px-8 py-20 text-center text-[13.5px] leading-8 text-slate-500">
-                    <div class="mb-2 text-4xl opacity-40">🎬</div>
-                    没找到视频
-                    <br />
-                    检查「设置」里的扫描目录
+                  <div class="flex h-full flex-col items-center justify-center gap-4 px-10 text-center">
+                    <div class="text-white/15">
+                      <IconList size={30} stroke={1.2} />
+                    </div>
+                    <div class="text-[13.5px] leading-6 text-white/40">
+                      用系统文件管理器挑选视频
+                      <br />
+                      <span class="text-[11.5px] text-white/25">
+                        选择器里能直接预览，点过即选中
+                      </span>
+                    </div>
+                    <button
+                      class="rounded-full bg-white px-5 py-2.5 text-[13.5px] font-semibold text-black"
+                      onClick={() => void pickFromSystem()}
+                    >
+                      打开文件管理器
+                    </button>
                   </div>
                 }
               >
-                <div class="mx-3 overflow-hidden rounded-2xl border border-white/5 bg-[#12151d]">
-                  <For each={videos()}>
-                    {(v) => (
-                      <div
-                        class="flex items-center gap-3 border-b border-white/5 px-3 py-2.5 last:border-0 active:bg-white/5"
-                        onClick={() => toggle(v.path)}
-                      >
-                        <div
-                          class="grid h-[22px] w-[22px] shrink-0 place-items-center rounded-full border text-[11px]"
-                          classList={{
-                            "border-indigo-500 bg-indigo-500 text-white": selected().has(v.path),
-                            "border-white/15 text-transparent": !selected().has(v.path),
-                          }}
-                        >
-                          ✓
-                        </div>
-                        <div class="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-white/5 text-[15px]">
-                          🎞️
-                        </div>
-                        <div class="min-w-0 flex-1">
-                          <div class="truncate text-[14px] font-medium">{v.name}</div>
-                          <div class="mt-1 flex items-center gap-2 text-[11.5px] text-slate-500">
-                            <span class="rounded bg-emerald-400/10 px-1.5 py-0.5 text-emerald-300">
-                              {v.ext}
-                            </span>
-                            <span>{formatSize(v.size)}</span>
-                            <span>{formatTime(v.modified)}</span>
-                          </div>
-                        </div>
+                <For each={pickedVideos()}>
+                  {(v) => (
+                    <button
+                      class="flex w-full items-center gap-3.5 px-5 py-3 text-left"
+                      onClick={() => togglePick(v.path)}
+                    >
+                      <div class="relative h-12 w-[68px] shrink-0 overflow-hidden rounded-[10px] border border-white/[0.07] bg-white/[0.04]">
+                        <Show when={v.thumb}>
+                          <img src={v.thumb} class="h-full w-full object-cover" alt="" />
+                        </Show>
                       </div>
-                    )}
-                  </For>
-                </div>
+                      <div class="min-w-0 flex-1">
+                        <div class="truncate text-[15px] font-medium tracking-tight text-white/90">
+                          {v.name}
+                        </div>
+                        <div class="mt-1 text-[12px] text-white/30">{formatSize(v.size)}</div>
+                      </div>
+                      <div
+                        class="grid h-[22px] w-[22px] shrink-0 place-items-center rounded-full border"
+                        classList={{
+                          "border-white bg-white text-black": picked().has(v.path),
+                          "border-white/15 text-transparent": !picked().has(v.path),
+                        }}
+                      >
+                        <IconCheck size={13} stroke={2.4} />
+                      </div>
+                    </button>
+                  )}
+                </For>
+                <button
+                  class="mx-5 mt-3 rounded-full border border-white/10 px-4 py-2 text-[12.5px] text-white/55"
+                  onClick={() => void pickFromSystem()}
+                >
+                  重新选择
+                </button>
               </Show>
-              <button
-                class="mx-3 mt-3 w-[calc(100%-1.5rem)] rounded-xl border border-white/10 py-3 text-[13px] text-slate-300"
-                onClick={() => void loadVideos()}
-              >
-                重新扫描
-              </button>
-            </Show>
+            </main>
+          </Show>
 
-            <Show when={tab() === "settings" && snap()}>
+          <Show when={screen() === "settings" && snap()}>
+            <SubHeader title="设置" onBack={() => setScreen("vault")} />
+            <main class="min-h-0 flex-1 overflow-y-auto">
               <SettingsPage
                 snap={snap() as Snapshot}
-                access={access()}
-                volumes={volumes()}
                 say={say}
                 onChanged={() => void refresh()}
               />
-            </Show>
-          </main>
-
-          <Show when={selected().size > 0}>
-            <div class="fixed inset-x-3 bottom-[calc(72px+env(safe-area-inset-bottom))] z-20 flex gap-2 rounded-2xl border border-white/10 bg-[#181c26] p-2">
-              <Show
-                when={tab() === "add"}
-                fallback={
-                  <>
-                    <ActionBtn onClick={() => void doUnhide()} disabled={busy()}>
-                      解除 {selected().size}
-                    </ActionBtn>
-                    <select
-                      class="flex-1 rounded-xl border border-white/10 bg-[#0f1219] px-2 text-[13px]"
-                      value=""
-                      onChange={(ev) => {
-                        const v = ev.currentTarget.value;
-                        if (v) void moveCategory(v);
-                      }}
-                    >
-                      <option value="">移动分类</option>
-                      <For each={categories()}>
-                        {(c) => <option value={c.id}>{c.name}</option>}
-                      </For>
-                    </select>
-                    <ActionBtn danger onClick={() => void doDelete()} disabled={busy()}>
-                      删除
-                    </ActionBtn>
-                  </>
-                }
-              >
-                <select
-                  class="flex-1 rounded-xl border border-white/10 bg-[#0f1219] px-2 text-[13px]"
-                  value={targetCat()}
-                  onChange={(ev) => setTargetCat(ev.currentTarget.value)}
-                >
-                  <For each={categories()}>{(c) => <option value={c.id}>{c.name}</option>}</For>
-                </select>
-                <button
-                  class="flex-1 rounded-xl bg-indigo-500 py-2.5 text-[13px] font-semibold text-white disabled:opacity-40"
-                  disabled={busy()}
-                  onClick={() => void doHide()}
-                >
-                  隐藏 {selected().size}
-                </button>
-              </Show>
-            </div>
+            </main>
           </Show>
 
-          <nav class="fixed inset-x-0 bottom-0 flex border-t border-white/5 bg-[#0b0d12] px-2 pb-[env(safe-area-inset-bottom)] pt-1">
-            <TabBtn active={tab() === "vault"} icon="🔒" label="私密库" onClick={() => switchTab("vault")} />
-            <TabBtn active={tab() === "add"} icon="➕" label="添加" onClick={() => switchTab("add")} />
-            <TabBtn
-              active={tab() === "settings"}
-              icon="⚙️"
-              label="设置"
-              onClick={() => switchTab("settings")}
-            />
-          </nav>
-
-          <Show when={player()}>
-            {(p) => (
-              <div class="fixed inset-0 z-50 flex flex-col bg-black">
-                <div class="flex items-center gap-2 px-[14px] pb-3 pt-[calc(10px+env(safe-area-inset-top))]">
-                  <div class="min-w-0 flex-1 truncate text-[13px] text-slate-300">
-                    {p().entry.name}
+          <Show when={sheet()}>
+            {(e) => (
+              <div class="fixed inset-0 z-40 flex flex-col justify-end">
+                <div class="flex-1 bg-black/60" onClick={() => setSheet(null)} />
+                <div class="rounded-t-[22px] border-t border-white/[0.08] bg-[#111214] px-4 pb-[calc(16px+env(safe-area-inset-bottom))] pt-3">
+                  <div class="mx-auto mb-3 h-1 w-9 rounded-full bg-white/15" />
+                  <div class="mb-1 truncate px-2 text-[13px] text-white/40">{e().name}</div>
+                  <SheetItem
+                    icon={<IconPlay size={17} />}
+                    label="播放"
+                    onClick={() => void play(e())}
+                  />
+                  <SheetItem
+                    icon={<IconUnlock size={17} />}
+                    label="解除私密"
+                    hint="回到原目录、恢复原后缀"
+                    onClick={() => void unhide(e())}
+                  />
+                  <div class="mt-1 border-t border-white/[0.06] pt-1">
+                    <div class="px-2 pb-1 pt-1 text-[11px] tracking-widest text-white/25">
+                      移动到
+                    </div>
+                    <div class="flex gap-2 overflow-x-auto px-2 pb-2">
+                      <For each={categories()}>
+                        {(c) => (
+                          <button
+                            class="shrink-0 rounded-full border border-white/10 px-3 py-1.5 text-[12.5px] text-white/60"
+                            classList={{ "opacity-40": c.id === e().category }}
+                            onClick={() => void moveTo(e(), c.id)}
+                          >
+                            {c.name}
+                          </button>
+                        )}
+                      </For>
+                    </div>
                   </div>
+                  <SheetItem
+                    icon={<IconTrash size={17} />}
+                    label="删除"
+                    danger
+                    onClick={() => void remove(e())}
+                  />
                   <button
-                    class="grid h-9 w-9 place-items-center rounded-full bg-white/10 text-[15px]"
-                    onClick={() => void closePlayer()}
+                    class="mt-2 w-full rounded-2xl bg-white/[0.06] py-3 text-[14px] text-white/60"
+                    onClick={() => setSheet(null)}
                   >
-                    ✕
-                  </button>
-                </div>
-                <video
-                  class="min-h-0 flex-1 bg-black object-contain"
-                  src={p().src}
-                  controls
-                  autoplay
-                  playsinline
-                  onEnded={() => void closePlayer()}
-                  onError={() => say("这个格式可能不支持内置播放，试试系统播放器")}
-                />
-                <div class="flex gap-2 p-3 pb-[calc(12px+env(safe-area-inset-bottom))]">
-                  <button
-                    class="flex-1 rounded-xl bg-indigo-500 py-3 text-[13.5px] font-semibold text-white"
-                    onClick={() => void closePlayer()}
-                  >
-                    关闭并重新隐藏
+                    取消
                   </button>
                 </div>
               </div>
             )}
           </Show>
 
+          <Show when={playing()}>
+            {(p) => (
+              <Player
+                src={p().entry.demoUrl ?? api.src(p().path)}
+                title={p().entry.name}
+                demo={!p().entry.demoUrl && snap()?.platform === "browser"}
+                onClose={() => void closePlayer()}
+              />
+            )}
+          </Show>
+
           <Show when={toast()}>
-            <div class="pointer-events-none fixed bottom-32 left-1/2 z-[60] max-w-[86vw] -translate-x-1/2 truncate rounded-full border border-white/10 bg-[#1e2230] px-4 py-2.5 text-[13px]">
+            <div class="pointer-events-none fixed bottom-28 left-1/2 z-[60] -translate-x-1/2 rounded-full border border-white/10 bg-[#1a1b1f] px-4 py-2 text-[12.5px] text-white/80">
               {toast()}
             </div>
           </Show>
@@ -526,63 +511,161 @@ export default function App() {
   );
 }
 
+function ListRow(props: { entry: Entry; onPlay: () => void; onMore: () => void }) {
+  const [thumb] = createResource(
+    () => props.entry.path,
+    () =>
+      props.entry.demoUrl
+        ? captureFrame(props.entry.demoUrl)
+        : getThumb(props.entry.path, props.entry.encrypted),
+  );
+
+  return (
+    <div class="flex items-center gap-3.5 px-5 py-2.5">
+      <button
+        class="relative h-12 w-[68px] shrink-0 overflow-hidden rounded-[10px] border border-white/[0.07]"
+        style={{ background: fallbackGradient(props.entry.name) }}
+        onClick={props.onPlay}
+      >
+        <Show when={thumb()}>
+          <img src={thumb()} class="h-full w-full object-cover" alt="" />
+        </Show>
+        <Show when={!thumb()}>
+          <div class="absolute inset-0 grid place-items-center text-white/35">
+            <Show when={props.entry.encrypted} fallback={<IconPlay size={15} />}>
+              <IconKey size={15} />
+            </Show>
+          </div>
+        </Show>
+      </button>
+      <button class="min-w-0 flex-1 text-left" onClick={props.onPlay}>
+        <div class="truncate text-[15px] font-medium tracking-tight text-white/90">
+          {props.entry.name}
+        </div>
+        <div class="mt-1 flex items-center gap-1.5 text-[12px] text-white/30">
+          <span class="uppercase">{props.entry.ext}</span>
+          <span class="text-white/15">·</span>
+          <span>{formatSize(props.entry.size)}</span>
+          <span class="text-white/15">·</span>
+          <span>{formatTime(props.entry.addedAt || props.entry.modified)}</span>
+        </div>
+      </button>
+      <button class="p-1 text-white/20" onClick={props.onMore}>
+        <IconMore size={18} />
+      </button>
+    </div>
+  );
+}
+
+function GridCard(props: { entry: Entry; onPlay: () => void; onMore: () => void }) {
+  const [thumb] = createResource(
+    () => props.entry.path,
+    () =>
+      props.entry.demoUrl
+        ? captureFrame(props.entry.demoUrl)
+        : getThumb(props.entry.path, props.entry.encrypted),
+  );
+
+  return (
+    <div>
+      <div
+        class="relative aspect-[4/3] w-full overflow-hidden rounded-[14px] border border-white/[0.07]"
+        style={{ background: fallbackGradient(props.entry.name) }}
+        onClick={props.onPlay}
+      >
+        <Show when={thumb()}>
+          <img src={thumb()} class="h-full w-full object-cover" alt="" />
+        </Show>
+        <Show when={!thumb()}>
+          <div class="absolute inset-0 grid place-items-center text-white/25">
+            <Show when={props.entry.encrypted} fallback={<IconPlay size={22} />}>
+              <IconKey size={22} />
+            </Show>
+          </div>
+        </Show>
+        <div class="absolute bottom-1.5 left-2 text-[10.5px] uppercase tracking-wide text-white/55 drop-shadow">
+          {props.entry.ext}
+        </div>
+        <button
+          class="absolute right-1.5 top-1.5 grid h-6 w-6 place-items-center rounded-full bg-black/45 text-white/70"
+          onClick={(ev) => {
+            ev.stopPropagation();
+            props.onMore();
+          }}
+        >
+          <IconMore size={14} />
+        </button>
+      </div>
+      <div class="mt-1.5 truncate px-0.5 text-[12.5px] text-white/75">{props.entry.name}</div>
+      <div class="mt-0.5 px-0.5 text-[11px] text-white/25">{formatSize(props.entry.size)}</div>
+    </div>
+  );
+}
+
 function Center(props: { children: string }) {
-  return <div class="grid h-full place-items-center text-[13.5px] text-slate-500">{props.children}</div>;
+  return <div class="grid h-full place-items-center text-[13px] text-white/30">{props.children}</div>;
 }
 
-function Chip(props: { active?: boolean; onClick: () => void; children: any }) {
+function SubHeader(props: { title: string; onBack: () => void; action?: any }) {
+  return (
+    <header class="flex shrink-0 items-center gap-2 px-3 pb-3 pt-3">
+      <button class="grid h-9 w-9 place-items-center text-white/50" onClick={props.onBack}>
+        <IconBack size={19} />
+      </button>
+      <div class="flex-1 text-[16px] font-semibold tracking-tight">{props.title}</div>
+      {props.action}
+    </header>
+  );
+}
+
+function Tab(props: { active: boolean; onClick: () => void; children: any }) {
   return (
     <button
-      class="shrink-0 rounded-full border px-3 py-1.5 text-[12.5px]"
+      class="relative shrink-0 pb-2.5 pt-1 text-[13.5px] transition-colors"
       classList={{
-        "border-indigo-500 bg-indigo-500/15 text-indigo-200": !!props.active,
-        "border-white/10 text-slate-400": !props.active,
+        "text-white/90": props.active,
+        "text-white/30": !props.active,
       }}
       onClick={props.onClick}
     >
       {props.children}
+      <Show when={props.active}>
+        <span class="absolute inset-x-0 -bottom-px h-px bg-white/70" />
+      </Show>
     </button>
   );
 }
 
-function ActionBtn(props: {
-  children: any;
-  danger?: boolean;
-  disabled?: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      class="flex-1 rounded-xl border py-2.5 text-[13px] font-semibold disabled:opacity-40"
-      classList={{
-        "border-rose-400/30 text-rose-300": !!props.danger,
-        "border-white/10 text-slate-200": !props.danger,
-      }}
-      disabled={props.disabled}
-      onClick={props.onClick}
-    >
-      {props.children}
-    </button>
-  );
-}
-
-function TabBtn(props: {
-  active: boolean;
-  icon: string;
+function SheetItem(props: {
+  icon: any;
   label: string;
+  hint?: string;
+  danger?: boolean;
   onClick: () => void;
 }) {
   return (
     <button
-      class="flex flex-1 flex-col items-center gap-0.5 rounded-xl py-2 text-[10.5px]"
-      classList={{
-        "text-slate-100": props.active,
-        "text-slate-500": !props.active,
-      }}
+      class="flex w-full items-center gap-3 rounded-xl px-2 py-3 text-left active:bg-white/5"
       onClick={props.onClick}
     >
-      <span class="text-[17px]">{props.icon}</span>
-      {props.label}
+      <span classList={{ "text-white/40": !props.danger, "text-rose-400/80": !!props.danger }}>
+        {props.icon}
+      </span>
+      <span class="flex-1">
+        <span
+          classList={{
+            "text-[14.5px]": true,
+            "text-white/85": !props.danger,
+            "text-rose-300/90": !!props.danger,
+          }}
+        >
+          {props.label}
+        </span>
+        <Show when={props.hint}>
+          <span class="ml-2 text-[11.5px] text-white/25">{props.hint}</span>
+        </Show>
+      </span>
+      <IconChevron size={15} class="text-white/15" />
     </button>
   );
 }

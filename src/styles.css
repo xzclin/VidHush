@@ -1,32 +1,39 @@
 @import "tailwindcss";
 
-:root {
-  color-scheme: dark;
-}
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
 
-html,
-body,
-#root {
-  height: 100%;
-}
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
 
-body {
-  margin: 0;
-  background: #0b0d12;
-  color: #e8ecf5;
-  font-family: -apple-system, "Noto Sans SC", "PingFang SC", system-ui, sans-serif;
-  -webkit-tap-highlight-color: transparent;
-  user-select: none;
-  overscroll-behavior: none;
-}
+  body {
+    margin: 0;
+    background: #08090a;
+    color: #e8ecf5;
+    font-family: -apple-system, "Noto Sans SC", "PingFang SC", system-ui, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+    overscroll-behavior: none;
+  }
 
-button,
-input,
-select {
-  font: inherit;
-  color: inherit;
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  img {
+    -webkit-user-drag: none;
+  }
 }
 
 button:active {
-  opacity: 0.75;
+  opacity: 0.82;
 }

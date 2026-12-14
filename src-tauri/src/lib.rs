@@ -64,6 +64,8 @@ pub struct Settings {
     pub salt: String,       // hex, 密码派生用
     #[serde(default)]
     pub key_hash: String,   // hex，校验密码
+    #[serde(default)]
+    pub player_pkg: String, // 用户选定的系统播放器包名
 }
 
 impl Default for Settings {
@@ -74,6 +76,7 @@ impl Default for Settings {
             vault_dir: String::new(),
             salt: String::new(),
             key_hash: String::new(),
+            player_pkg: String::new(),
         }
     }
 }
@@ -111,6 +114,7 @@ pub struct PublicSettings {
     pub mode: String,
     pub player: String,
     pub vault_dir: String,
+    pub player_pkg: String,
     pub has_password: bool,
     pub locked: bool,
 }
@@ -131,17 +135,6 @@ pub struct Entry {
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct VideoFile {
-    pub path: String,
-    pub name: String,
-    pub ext: String,
-    pub size: u64,
-    pub modified: u64,
-    pub hidden: bool,
-}
-
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
 pub struct RootInfo {
     pub path: String,
     pub exists: bool,
@@ -154,6 +147,14 @@ pub struct Volume {
     pub path: String,
     pub label: String,
     pub removable: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageInfo {
+    pub vault_bytes: u64,
+    pub vault_count: usize,
+    pub cache_bytes: u64,
 }
 
 #[derive(Serialize, Clone)]
@@ -204,6 +205,21 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         i += 2;
     }
     Some(out)
+}
+
+/// 配置与索引放到手机存储的隐藏目录，卸载重装后还能读回来
+pub const STORE_DIR: &str = ".vidhush";
+
+fn external_base() -> String {
+    let mut base = std::env::var("EXTERNAL_STORAGE").unwrap_or_default();
+    if base.trim().is_empty() {
+        base = "/storage/emulated/0".into();
+    }
+    base.trim_end_matches('/').to_string()
+}
+
+fn store_dir() -> PathBuf {
+    PathBuf::from(format!("{}/{}", external_base(), STORE_DIR))
 }
 
 fn default_roots() -> Vec<String> {
@@ -260,10 +276,6 @@ fn ext_of(name: &str) -> String {
     }
 }
 
-fn is_video_name(name: &str) -> bool {
-    VIDEO_EXTS.contains(&ext_of(name).as_str())
-}
-
 fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > MAX_SCAN_DEPTH || out.len() >= MAX_ENTRIES {
         return;
@@ -303,14 +315,6 @@ fn collect_files(dirs: &[String]) -> Vec<PathBuf> {
     out
 }
 
-fn scan_dirs(data: &Data) -> Vec<String> {
-    let mut dirs = data.roots.clone();
-    if !data.settings.vault_dir.trim().is_empty() && !dirs.contains(&data.settings.vault_dir) {
-        dirs.push(data.settings.vault_dir.clone());
-    }
-    dirs
-}
-
 fn to_entry(path: &Path, meta: &ItemMeta) -> Option<Entry> {
     let file_name = path.file_name()?.to_string_lossy().to_string();
     let shown = strip_vault(&file_name)?.to_string();
@@ -345,18 +349,37 @@ fn to_entry(path: &Path, meta: &ItemMeta) -> Option<Entry> {
 
 fn scan_vault(data: &Data) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
-    for p in collect_files(&scan_dirs(data)) {
-        let name = match p.file_name() {
-            Some(n) => n.to_string_lossy().to_string(),
-            None => continue,
-        };
-        if !is_vault_name(&name) {
+    let mut seen: Vec<String> = Vec::new();
+
+    // 1) 索引里登记过的（卸载重装后靠这个恢复）
+    for (path, meta) in data.items.iter() {
+        let p = PathBuf::from(path);
+        if !p.is_file() {
             continue;
         }
-        let key = p.to_string_lossy().to_string();
-        let meta = match data.items.get(&key) {
-            Some(m) => m.clone(),
-            None => ItemMeta {
+        if let Some(e) = to_entry(&p, meta) {
+            seen.push(path.clone());
+            entries.push(e);
+        }
+    }
+
+    // 2) 私密目录里没有登记的文件，兜底显示出来
+    if !data.settings.vault_dir.trim().is_empty() {
+        let mut files = Vec::new();
+        walk(Path::new(&data.settings.vault_dir), 0, &mut files);
+        for p in files {
+            let key = p.to_string_lossy().to_string();
+            if seen.contains(&key) {
+                continue;
+            }
+            let name = match p.file_name() {
+                Some(n) => n.to_string_lossy().to_string(),
+                None => continue,
+            };
+            if !is_vault_name(&name) {
+                continue;
+            }
+            let meta = ItemMeta {
                 category: "default".into(),
                 added_at: 0,
                 origin_dir: p
@@ -365,48 +388,15 @@ fn scan_vault(data: &Data) -> Vec<Entry> {
                     .unwrap_or_default(),
                 original_name: strip_vault(&name).unwrap_or("").to_string(),
                 encrypted: false,
-            },
-        };
-        if let Some(e) = to_entry(&p, &meta) {
-            entries.push(e);
+            };
+            if let Some(e) = to_entry(&p, &meta) {
+                entries.push(e);
+            }
         }
     }
+
     entries.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| a.name.cmp(&b.name)));
     entries
-}
-
-fn scan_plain_videos(data: &Data) -> Vec<VideoFile> {
-    let mut out: Vec<VideoFile> = Vec::new();
-    for p in collect_files(&data.roots) {
-        let name = match p.file_name() {
-            Some(n) => n.to_string_lossy().to_string(),
-            None => continue,
-        };
-        if name.starts_with('.') || is_vault_name(&name) || !is_video_name(&name) {
-            continue;
-        }
-        let md = fs::metadata(&p).ok();
-        let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
-        if size < 1024 {
-            continue;
-        }
-        let modified = md
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        out.push(VideoFile {
-            path: p.to_string_lossy().to_string(),
-            name: name.clone(),
-            ext: ext_of(&name),
-            size,
-            modified,
-            hidden: false,
-        });
-    }
-    out.sort_by(|a, b| b.modified.cmp(&a.modified));
-    out
 }
 
 fn free_path(path: &Path) -> PathBuf {
@@ -645,6 +635,7 @@ fn bootstrap(state: State<'_, AppState>) -> Result<Snapshot, String> {
         mode,
         player,
         vault_dir: data.settings.vault_dir.clone(),
+        player_pkg: data.settings.player_pkg.clone(),
         has_password: !data.settings.key_hash.is_empty(),
         locked,
     };
@@ -655,12 +646,6 @@ fn bootstrap(state: State<'_, AppState>) -> Result<Snapshot, String> {
         platform: std::env::consts::OS.to_string(),
         settings,
     })
-}
-
-#[tauri::command]
-fn list_videos(state: State<'_, AppState>) -> Result<Vec<VideoFile>, String> {
-    let data = take(&state);
-    Ok(scan_plain_videos(&data))
 }
 
 #[tauri::command]
@@ -692,18 +677,15 @@ fn list_volumes() -> Vec<Volume> {
 
 #[tauri::command]
 fn check_access(state: State<'_, AppState>) -> Vec<RootInfo> {
-    let data = take(&state);
-    let mut out: Vec<RootInfo> = Vec::new();
-    for r in scan_dirs(&data) {
-        let exists = Path::new(&r).is_dir();
-        let readable = fs::read_dir(Path::new(&r)).is_ok();
-        out.push(RootInfo {
-            path: r,
-            exists,
-            readable,
-        });
-    }
-    out
+    let dir = state.dir.clone();
+    let probe = dir.join(".probe");
+    let readable = fs::write(&probe, b"1").is_ok();
+    let _ = fs::remove_file(&probe);
+    vec![RootInfo {
+        path: dir.to_string_lossy().to_string(),
+        exists: dir.is_dir(),
+        readable,
+    }]
 }
 
 #[tauri::command]
@@ -738,6 +720,34 @@ fn unlock(state: State<'_, AppState>, password: String) -> Result<bool, String> 
     Ok(true)
 }
 
+/// 当前已解锁时导出主密钥（给生物识别加密保存用）
+#[tauri::command]
+fn export_key(state: State<'_, AppState>) -> Result<String, String> {
+    let key = *take_key(&state);
+    match key {
+        Some(k) => Ok(hex(&k)),
+        None => Err("请先用密码解锁".into()),
+    }
+}
+
+/// 用生物识别拿回来的主密钥解锁
+#[tauri::command]
+fn unlock_with_key(state: State<'_, AppState>, key_hex: String) -> Result<bool, String> {
+    let bytes = unhex(&key_hex).ok_or_else(|| "密钥格式错误".to_string())?;
+    if bytes.len() != 32 {
+        return Err("密钥长度错误".into());
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    let data = take(&state);
+    if data.settings.key_hash.is_empty() || hex(&key) != data.settings.key_hash {
+        return Ok(false);
+    }
+    drop(data);
+    *take_key(&state) = Some(key);
+    Ok(true)
+}
+
 #[tauri::command]
 fn lock(state: State<'_, AppState>) -> Result<(), String> {
     *take_key(&state) = None;
@@ -750,6 +760,7 @@ fn update_settings(
     mode: Option<String>,
     player: Option<String>,
     vault_dir: Option<String>,
+    player_pkg: Option<String>,
 ) -> Result<(), String> {
     let mut data = take(&state);
     if let Some(m) = mode {
@@ -774,23 +785,10 @@ fn update_settings(
         }
         data.settings.vault_dir = t;
     }
-    save_data(&state.dir, &data)
-}
-
-#[tauri::command]
-fn set_roots(state: State<'_, AppState>, roots: Vec<String>) -> Result<Snapshot, String> {
-    let mut data = take(&state);
-    let mut clean: Vec<String> = Vec::new();
-    for r in roots {
-        let t = r.trim().trim_end_matches('/').to_string();
-        if !t.is_empty() && !clean.contains(&t) {
-            clean.push(t);
-        }
+    if let Some(p) = player_pkg {
+        data.settings.player_pkg = p.trim().to_string();
     }
-    data.roots = clean;
-    save_data(&state.dir, &data)?;
-    drop(data);
-    bootstrap(state)
+    save_data(&state.dir, &data)
 }
 
 #[tauri::command]
@@ -1006,6 +1004,50 @@ fn delete_category(state: State<'_, AppState>, id: String) -> Result<(), String>
 }
 
 /// 播放前把私密文件变成可播放的临时文件，返回路径
+fn dir_size(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for item in rd.flatten() {
+            let p = item.path();
+            if let Ok(md) = fs::metadata(&p) {
+                if md.is_dir() {
+                    total += dir_size(&p);
+                } else {
+                    total += md.len();
+                }
+            }
+        }
+    }
+    total
+}
+
+#[tauri::command]
+fn storage_info(state: State<'_, AppState>) -> StorageInfo {
+    let data = take(&state);
+    let entries = scan_vault(&data);
+    StorageInfo {
+        vault_bytes: entries.iter().map(|e| e.size).sum(),
+        vault_count: entries.len(),
+        cache_bytes: dir_size(&state.cache),
+    }
+}
+
+#[tauri::command]
+fn clear_cache(state: State<'_, AppState>) -> Result<u64, String> {
+    let before = dir_size(&state.cache);
+    if let Ok(rd) = fs::read_dir(&state.cache) {
+        for item in rd.flatten() {
+            let p = item.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    Ok(before)
+}
+
 #[tauri::command]
 fn prepare_play(state: State<'_, AppState>, path: String) -> Result<String, String> {
     let src = PathBuf::from(&path);
@@ -1073,11 +1115,52 @@ fn finish_play(state: State<'_, AppState>, path: String) -> Result<String, Strin
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("thumbnail")
+                .setup(|_app, _api| {
+                    #[cfg(target_os = "android")]
+                    _api.register_android_plugin("com.vidhush.app", "ThumbnailPlugin")?;
+                    Ok(())
+                })
+                .build(),
+        )
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("biometric")
+                .setup(|_app, _api| {
+                    #[cfg(target_os = "android")]
+                    _api.register_android_plugin("com.vidhush.app", "BiometricPlugin")?;
+                    Ok(())
+                })
+                .build(),
+        )
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("picker")
+                .setup(|_app, _api| {
+                    #[cfg(target_os = "android")]
+                    _api.register_android_plugin("com.vidhush.app", "VaultPickerPlugin")?;
+                    Ok(())
+                })
+                .build(),
+        )
         .setup(|app| {
-            let dir = app
+            let fallback = app
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from("."));
+            let public = store_dir();
+            let dir = match fs::create_dir_all(&public) {
+                Ok(_) => {
+                    let probe = public.join(".probe");
+                    if fs::write(&probe, b"1").is_ok() {
+                        let _ = fs::remove_file(&probe);
+                        let _ = fs::write(public.join(".nomedia"), b"");
+                        public
+                    } else {
+                        fallback.clone()
+                    }
+                }
+                Err(_) => fallback.clone(),
+            };
             let cache = app
                 .path()
                 .app_cache_dir()
@@ -1096,14 +1179,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
-            list_videos,
             list_volumes,
             check_access,
             setup_password,
             unlock,
+            export_key,
+            unlock_with_key,
             lock,
             update_settings,
-            set_roots,
             hide_videos,
             unhide_items,
             delete_items,
@@ -1111,6 +1194,8 @@ pub fn run() {
             create_category,
             rename_category,
             delete_category,
+            storage_info,
+            clear_cache,
             prepare_play,
             finish_play
         ])

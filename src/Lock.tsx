@@ -1,13 +1,34 @@
-import { createSignal } from "solid-js";
-import { api } from "./lib/api";
+import { Show, createSignal, onMount } from "solid-js";
+import { api, type BioStatus } from "./lib/api";
+import { IconLock } from "./icons";
 
 export function LockScreen(props: { say: (m: string) => void; onUnlock: () => void }) {
   const [pwd, setPwd] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
+  const [bio, setBio] = createSignal<BioStatus>({ available: false, enabled: false });
+
+  async function tryBio(auto = false) {
+    try {
+      const key = await api.bioUnlock();
+      const ok = await api.unlockWithKey(key);
+      if (ok) props.onUnlock();
+      else props.say("指纹解锁失败，请用密码");
+    } catch (e) {
+      if (!auto) props.say(String(e));
+    }
+  }
+
+  onMount(async () => {
+    try {
+      const st = await api.bioStatus();
+      setBio(st);
+      if (st.enabled && st.available) void tryBio(true);
+    } catch {
+      /* ignore */
+    }
+  });
 
   async function submit() {
     if (!pwd()) return;
-    setBusy(true);
     try {
       const ok = await api.unlock(pwd());
       if (ok) {
@@ -19,16 +40,17 @@ export function LockScreen(props: { say: (m: string) => void; onUnlock: () => vo
     } catch (e) {
       props.say(String(e));
     }
-    setBusy(false);
   }
 
   return (
-    <div class="flex h-full flex-col items-center justify-center gap-3 px-8">
-      <div class="text-[42px]">🔐</div>
-      <div class="text-[18px] font-bold">私密库已锁定</div>
-      <div class="text-[12.5px] text-slate-500">输入密码解锁</div>
+    <div class="flex h-full flex-col items-center justify-center px-9">
+      <div class="text-white/20">
+        <IconLock size={30} stroke={1.2} />
+      </div>
+      <div class="mt-5 text-[16px] font-medium tracking-tight text-white/85">私密库已锁定</div>
+      <div class="mt-1 text-[12.5px] text-white/30">输入密码继续</div>
       <input
-        class="mt-2 w-full rounded-xl border border-white/10 bg-[#12151d] px-3 py-3 text-center tracking-[3px] outline-none focus:border-indigo-500"
+        class="mt-7 w-full rounded-xl border border-white/10 bg-white/[0.04] px-4 py-3 text-center text-[15px] tracking-[0.2em] text-white/90 outline-none focus:border-white/25"
         type="password"
         placeholder="密码"
         value={pwd()}
@@ -38,12 +60,19 @@ export function LockScreen(props: { say: (m: string) => void; onUnlock: () => vo
         }}
       />
       <button
-        class="w-full rounded-xl bg-indigo-500 py-3 text-[14px] font-semibold text-white disabled:opacity-40"
-        disabled={busy()}
+        class="mt-3 w-full rounded-xl bg-white py-3 text-[14px] font-semibold text-black"
         onClick={() => void submit()}
       >
         解锁
       </button>
+      <Show when={bio().enabled && bio().available}>
+        <button
+          class="mt-2 w-full rounded-xl border border-white/15 py-3 text-[14px] text-white/70"
+          onClick={() => void tryBio()}
+        >
+          用指纹 / 人脸解锁
+        </button>
+      </Show>
     </div>
   );
 }

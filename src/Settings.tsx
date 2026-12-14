@@ -1,26 +1,51 @@
-import { For, Show, createSignal } from "solid-js";
+import { For, Show, createSignal, onMount } from "solid-js";
 import {
   api,
-  type RootInfo,
+  formatSize,
+  type BioStatus,
+  type PlayerApp,
   type Snapshot,
-  type Volume,
+  type StorageInfo,
 } from "./lib/api";
+import { IconChevron, IconPlus, IconTrash } from "./icons";
 
-function Section(props: { title: string; children: any }) {
+function Group(props: { label?: string; children: any }) {
   return (
-    <>
-      <div class="px-4 pb-2 pt-5 text-[11px] tracking-[1.5px] text-slate-500">{props.title}</div>
-      <div class="mx-3 overflow-hidden rounded-2xl border border-white/5 bg-[#12151d]">
-        {props.children}
-      </div>
-    </>
+    <div class="mt-6">
+      <Show when={props.label}>
+        <div class="px-5 pb-2 text-[10.5px] tracking-[0.18em] text-white/25">{props.label}</div>
+      </Show>
+      <div class="border-y border-white/[0.06]">{props.children}</div>
+    </div>
   );
 }
 
-function Row(props: { children: any }) {
+function Row(props: {
+  label: string;
+  value?: string;
+  hint?: string;
+  onClick?: () => void;
+  children?: any;
+}) {
   return (
-    <div class="flex items-center gap-2 border-b border-white/5 px-3 py-3 last:border-0">
+    <div
+      class="flex min-h-[52px] items-center gap-3 border-b border-white/[0.06] px-5 last:border-0"
+      classList={{ "active:bg-white/[0.03]": !!props.onClick }}
+      onClick={() => props.onClick?.()}
+    >
+      <div class="min-w-0 flex-1">
+        <div class="text-[14.5px] text-white/85">{props.label}</div>
+        <Show when={props.hint}>
+          <div class="mt-0.5 text-[11.5px] leading-4 text-white/25">{props.hint}</div>
+        </Show>
+      </div>
       {props.children}
+      <Show when={props.value}>
+        <div class="max-w-[52%] truncate text-[13px] text-white/35">{props.value}</div>
+      </Show>
+      <Show when={props.onClick}>
+        <IconChevron size={14} class="text-white/15" />
+      </Show>
     </div>
   );
 }
@@ -31,14 +56,14 @@ function Seg<T extends string>(props: {
   onChange: (v: T) => void;
 }) {
   return (
-    <div class="flex gap-1 rounded-xl border border-white/10 bg-[#0f1219] p-1">
+    <div class="flex rounded-full bg-white/[0.06] p-0.5">
       <For each={props.options}>
         {(o) => (
           <button
-            class="flex-1 rounded-lg py-2 text-[12.5px]"
+            class="rounded-full px-3 py-1.5 text-[12.5px] transition-colors"
             classList={{
-              "bg-indigo-500 font-semibold text-white": props.value === o.value,
-              "text-slate-400": props.value !== o.value,
+              "bg-white text-black font-medium": props.value === o.value,
+              "text-white/40": props.value !== o.value,
             }}
             onClick={() => props.onChange(o.value)}
           >
@@ -50,23 +75,35 @@ function Seg<T extends string>(props: {
   );
 }
 
-const inputCls =
-  "min-w-0 flex-1 rounded-xl border border-white/10 bg-[#0f1219] px-3 py-2.5 text-[13px] outline-none focus:border-indigo-500";
-const btnCls =
-  "shrink-0 rounded-xl bg-indigo-500 px-3.5 py-2.5 text-[12.5px] font-semibold text-white disabled:opacity-40";
-
 export function SettingsPage(props: {
   snap: Snapshot;
-  access: RootInfo[];
-  volumes: Volume[];
   say: (m: string) => void;
   onChanged: () => void;
 }) {
-  const [newCat, setNewCat] = createSignal("");
-  const [rootInput, setRootInput] = createSignal("");
+  const [pwdOpen, setPwdOpen] = createSignal(false);
   const [pwd, setPwd] = createSignal("");
+  const [newCat, setNewCat] = createSignal("");
+  const [vaultOpen, setVaultOpen] = createSignal(false);
   const [vaultInput, setVaultInput] = createSignal(props.snap.settings.vaultDir);
-  const [editing, setEditing] = createSignal<{ id: string; name: string } | null>(null);
+  const [storage, setStorage] = createSignal<StorageInfo | null>(null);
+  const [players, setPlayers] = createSignal<PlayerApp[]>([]);
+  const [playerSheet, setPlayerSheet] = createSignal(false);
+  const [bio, setBio] = createSignal<BioStatus>({ available: false, enabled: false });
+
+  onMount(() => {
+    void api
+      .bioStatus()
+      .then(setBio)
+      .catch(() => setBio({ available: false, enabled: false }));
+    void api
+      .listPlayers()
+      .then(setPlayers)
+      .catch(() => setPlayers([]));
+    void api
+      .storageInfo()
+      .then(setStorage)
+      .catch(() => setStorage(null));
+  });
 
   async function run(fn: () => Promise<unknown>, ok: string) {
     try {
@@ -81,260 +118,263 @@ export function SettingsPage(props: {
   const s = () => props.snap.settings;
 
   return (
-    <div class="pb-6">
-      <Section title="播放">
-        <div class="flex flex-col gap-2 px-3 py-3">
-          <div class="text-[13px]">默认播放器</div>
-          <Seg
-            value={s().player}
-            options={[
-              { value: "builtin", label: "内置播放" },
-              { value: "system", label: "系统播放器" },
-            ]}
-            onChange={(v) => void run(() => api.updateSettings({ player: v }), "已更新")}
-          />
-          <div class="text-[11.5px] leading-5 text-slate-500">
-            内置播放用网页内核，MP4/H.264 最稳；MKV、HEVC 建议系统播放器。
-          </div>
-        </div>
-      </Section>
-
-      <Section title="加密">
-        <div class="flex flex-col gap-2 px-3 py-3">
-          <div class="text-[13px]">加密方式</div>
+    <div class="pb-16">
+      <Group label="加密">
+        <Row label="加密方式">
           <Seg
             value={s().mode}
             options={[
-              { value: "rename", label: "仅改后缀" },
-              { value: "aes", label: "AES-256 加密" },
+              { value: "rename", label: "改后缀" },
+              { value: "aes", label: "AES-256" },
             ]}
             onChange={(v) => {
               if (v === "aes" && !s().hasPassword) {
-                props.say("请先在下面设置密码");
+                setPwdOpen(true);
+                props.say("先设置密码");
                 return;
               }
               void run(() => api.updateSettings({ mode: v }), "已更新");
             }}
           />
-          <div class="text-[11.5px] leading-5 text-slate-500">
-            {s().mode === "aes"
-              ? "文件内容用 AES-256-GCM 分块加密，密码丢了无法恢复。"
-              : "只把后缀改成 .vhush，速度最快。"}
-          </div>
-        </div>
-        <Row>
-          <input
-            class={inputCls}
-            type="password"
-            placeholder={s().hasPassword ? "修改密码（至少 4 位）" : "设置密码（至少 4 位）"}
-            value={pwd()}
-            onInput={(e) => setPwd(e.currentTarget.value)}
-          />
-          <button
-            class={btnCls}
-            onClick={() => {
-              if (pwd().length < 4) {
-                props.say("密码至少 4 位");
-                return;
-              }
-              void run(() => api.setupPassword(pwd()), "密码已保存");
-              setPwd("");
-            }}
-          >
-            保存
-          </button>
         </Row>
-      </Section>
-
-      <Section title="私密文件存放位置">
-        <div class="flex flex-col gap-2 px-3 py-3">
-          <div class="truncate text-[13px]">
-            {s().vaultDir || "原地保存（留在视频所在目录）"}
-          </div>
-          <Seg
-            value={s().vaultDir ? "custom" : "origin"}
-            options={[
-              { value: "origin", label: "原地保存" },
-              { value: "custom", label: "统一目录" },
-            ]}
-            onChange={(v) => {
-              if (v === "origin") {
-                void run(() => api.updateSettings({ vaultDir: "" }), "已切换为原地保存");
-              } else if (!vaultInput()) {
-                const vol = props.volumes[0]?.path ?? "/storage/emulated/0";
-                setVaultInput(`${vol}/VidHush`);
-              }
-            }}
-          />
-        </div>
-        <div class="flex flex-col gap-2 px-3 pb-3">
-          <div class="text-[11.5px] text-slate-500">存放卷（SD 卡按需选择）</div>
-          <div class="flex gap-2 overflow-x-auto pb-1">
-            <For each={props.volumes}>
-              {(v) => (
-                <button
-                  class="shrink-0 rounded-full border border-white/10 px-3 py-1.5 text-[12px] text-slate-300"
-                  onClick={() => {
-                    const m = vaultInput().match(/\/VidHush[^/]*$/);
-                    setVaultInput(`${v.path}${m ? m[0] : "/VidHush"}`);
-                  }}
-                >
-                  {v.label}
-                </button>
-              )}
-            </For>
-          </div>
-          <div class="flex gap-2">
+        <Row
+          label={s().hasPassword ? "修改密码" : "设置密码"}
+          hint={s().hasPassword ? "密码只存在你脑子里，忘了就打不开" : "至少 4 位"}
+          onClick={() => setPwdOpen(true)}
+        />
+        <Show when={pwdOpen()}>
+          <div class="flex gap-2 px-5 py-3">
             <input
-              class={inputCls}
-              placeholder="/storage/emulated/0/VidHush"
-              value={vaultInput()}
-              onInput={(e) => setVaultInput(e.currentTarget.value)}
+              class="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2.5 text-[14px] outline-none focus:border-white/25"
+              type="password"
+              placeholder="密码"
+              value={pwd()}
+              onInput={(e) => setPwd(e.currentTarget.value)}
             />
             <button
-              class={btnCls}
+              class="rounded-xl bg-white px-4 py-2.5 text-[13px] font-semibold text-black"
               onClick={() => {
-                if (!vaultInput().trim()) return;
-                void run(
-                  () => api.updateSettings({ vaultDir: vaultInput().trim() }),
-                  "已更新位置",
-                );
+                if (pwd().length < 4) {
+                  props.say("至少 4 位");
+                  return;
+                }
+                void run(() => api.setupPassword(pwd()), "密码已保存");
+                setPwd("");
+                setPwdOpen(false);
               }}
             >
-              应用
+              保存
             </button>
           </div>
-          <div class="text-[11.5px] leading-5 text-slate-500">
-            改位置只影响以后隐藏的文件，已隐藏的仍在原位。
-          </div>
-        </div>
-      </Section>
+        </Show>
+      </Group>
 
-      <Section title="扫描目录">
-        <For each={props.snap.roots}>
-          {(r) => (
-            <Row>
-              <div class="min-w-0 flex-1">
-                <div class="truncate text-[12.5px]">{r}</div>
-                <div class="mt-0.5 text-[11px] text-slate-500">
-                  {(() => {
-                    const info = props.access.find((a) => a.path === r);
-                    if (!info) return "—";
-                    if (info.readable) return "可读 ✓";
-                    return info.exists ? "无权限" : "目录不存在";
-                  })()}
-                </div>
-              </div>
+      <Group label="存放">
+        <Row
+          label="私密文件位置"
+          value={s().vaultDir || "原地"}
+          hint={s().vaultDir ? undefined : "留在视频原本的目录里，只改后缀名"}
+          onClick={() => setVaultOpen(!vaultOpen())}
+        />
+        <Show when={vaultOpen()}>
+          <div class="space-y-2 border-t border-white/[0.06] px-5 py-3">
+            <div class="flex gap-2">
               <button
-                class="shrink-0 rounded-lg border border-rose-400/30 px-2.5 py-1.5 text-[11.5px] text-rose-300"
+                class="flex-1 rounded-xl border border-white/10 py-2 text-[12.5px]"
+                classList={{ "border-white/40 text-white/90": !s().vaultDir, "text-white/40": !!s().vaultDir }}
+                onClick={() => void run(() => api.updateSettings({ vaultDir: "" }), "已改为原地")}
+              >
+                原地保存
+              </button>
+              <button
+                class="flex-1 rounded-xl border border-white/10 py-2 text-[12.5px]"
+                classList={{ "border-white/40 text-white/90": !!s().vaultDir, "text-white/40": !s().vaultDir }}
+                onClick={() => {
+                  if (!vaultInput()) setVaultInput("/storage/emulated/0/VidHush");
+                }}
+              >
+                统一目录
+              </button>
+            </div>
+            <div class="flex gap-2">
+              <input
+                class="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2.5 text-[12.5px] outline-none focus:border-white/25"
+                value={vaultInput()}
+                placeholder="/storage/emulated/0/VidHush"
+                onInput={(e) => setVaultInput(e.currentTarget.value)}
+              />
+              <button
+                class="rounded-xl bg-white px-3.5 py-2.5 text-[12.5px] font-semibold text-black"
                 onClick={() =>
                   void run(
-                    () => api.setRoots(props.snap.roots.filter((x) => x !== r)),
-                    "已移除",
+                    () => api.updateSettings({ vaultDir: vaultInput().trim() }),
+                    "已更新",
                   )
                 }
               >
-                移除
+                应用
               </button>
-            </Row>
-          )}
-        </For>
-        <Row>
-          <input
-            class={inputCls}
-            placeholder="/storage/emulated/0/Movies"
-            value={rootInput()}
-            onInput={(e) => setRootInput(e.currentTarget.value)}
-          />
-          <button
-            class={btnCls}
-            onClick={() => {
-              if (!rootInput().trim()) return;
-              void run(
-                () => api.setRoots([...props.snap.roots, rootInput().trim()]),
-                "已添加目录",
-              );
-              setRootInput("");
-            }}
-          >
-            添加
-          </button>
-        </Row>
-      </Section>
+            </div>
+            <div class="text-[11px] text-white/25">
+              SD 卡路径一般是 /storage/XXXX-XXXX/VidHush
+            </div>
+          </div>
+        </Show>
+      </Group>
 
-      <Section title="分类">
+      <Group label="播放">
+        <Row label="默认播放器">
+          <Seg
+            value={s().player}
+            options={[
+              { value: "builtin", label: "内置" },
+              { value: "system", label: "系统" },
+            ]}
+            onChange={(v) => {
+              void run(() => api.updateSettings({ player: v }), "已更新");
+              if (v === "system") void api.listPlayers().then(setPlayers).catch(() => {});
+            }}
+          />
+        </Row>
+        <Show when={s().player === "system"}>
+          <Row
+            label="指定播放器"
+            value={
+              players().find((p) => p.package === s().playerPkg)?.label ?? "每次都让我选"
+            }
+            onClick={() => setPlayerSheet(!playerSheet())}
+          />
+          <Show when={playerSheet()}>
+            <div class="px-3 py-2">
+              <For each={players()}>
+                {(p) => (
+                  <button
+                    class="flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left active:bg-white/5"
+                    onClick={() => {
+                      void run(() => api.updateSettings({ playerPkg: p.package }), "已选择");
+                      setPlayerSheet(false);
+                    }}
+                  >
+                    <span class="text-[13.5px] text-white/80">{p.label}</span>
+                    <span class="text-[11px] text-white/25">{p.package}</span>
+                  </button>
+                )}
+              </For>
+              <Show when={players().length === 0}>
+                <div class="px-3 py-2 text-[12px] text-white/30">没找到可用的视频播放器</div>
+              </Show>
+              <button
+                class="mt-1 w-full rounded-xl px-3 py-2.5 text-left text-[13px] text-white/50 active:bg-white/5"
+                onClick={() => {
+                  void run(() => api.updateSettings({ playerPkg: "" }), "已选择");
+                  setPlayerSheet(false);
+                }}
+              >
+                每次弹系统选择
+              </button>
+            </div>
+          </Show>
+        </Show>
+      </Group>
+
+      <Group label="分类">
         <For each={props.snap.categories}>
           {(c) => (
-            <Row>
-              <div class="min-w-0 flex-1">
-                <Show
-                  when={editing()?.id === c.id}
-                  fallback={
-                    <div class="text-[13px]" onClick={() => setEditing({ id: c.id, name: c.name })}>
-                      {c.name}
-                    </div>
-                  }
-                >
-                  <input
-                    class={inputCls}
-                    value={editing()?.name ?? ""}
-                    autofocus
-                    onInput={(e) => setEditing({ id: c.id, name: e.currentTarget.value })}
-                    onBlur={() => {
-                      const ed = editing();
-                      if (ed && ed.name.trim() && ed.name !== c.name) {
-                        void run(() => api.renameCategory(c.id, ed.name), "已重命名");
-                      }
-                      setEditing(null);
-                    }}
-                  />
-                </Show>
-                <div class="mt-0.5 text-[11px] text-slate-500">
-                  {props.snap.entries.filter((e) => e.category === c.id).length} 个视频
-                </div>
+            <div class="flex items-center gap-3 border-b border-white/[0.06] px-5 py-3 last:border-0">
+              <div class="flex-1 text-[14px] text-white/80">{c.name}</div>
+              <div class="text-[12px] text-white/25">
+                {props.snap.entries.filter((e) => e.category === c.id).length}
               </div>
               <Show when={c.id !== "default"}>
                 <button
-                  class="shrink-0 rounded-lg border border-rose-400/30 px-2.5 py-1.5 text-[11.5px] text-rose-300"
+                  class="p-1.5 text-white/25"
                   onClick={() => void run(() => api.deleteCategory(c.id), "已删除")}
                 >
-                  删除
+                  <IconTrash size={16} />
                 </button>
               </Show>
-            </Row>
+            </div>
           )}
         </For>
-        <Row>
+        <div class="flex gap-2 px-5 py-3">
           <input
-            class={inputCls}
-            placeholder="新分类名，如「工作」"
+            class="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2.5 text-[12.5px] outline-none focus:border-white/25"
+            placeholder="新建分类"
             value={newCat()}
             onInput={(e) => setNewCat(e.currentTarget.value)}
           />
           <button
-            class={btnCls}
+            class="grid h-10 w-10 place-items-center rounded-xl border border-white/10 text-white/60"
             onClick={() => {
               if (!newCat().trim()) return;
               void run(() => api.createCategory(newCat()), "已创建");
               setNewCat("");
             }}
           >
-            新建
+            <IconPlus size={16} />
           </button>
-        </Row>
-      </Section>
+        </div>
+      </Group>
 
-      <Section title="关于">
-        <Row>
-          <div class="min-w-0 flex-1">
-            <div class="text-[13px]">VidHush 0.1.0</div>
-            <div class="mt-1 flex items-center gap-1.5 text-[11.5px] text-slate-500">
-              私密后缀
-              <span class="rounded bg-emerald-400/10 px-1.5 py-0.5 text-emerald-300">.vhush</span>
-            </div>
-          </div>
-        </Row>
-      </Section>
+      <Group label="解锁">
+        <Row
+          label="指纹 / 人脸解锁"
+          value={bio().enabled ? "已开启" : "未开启"}
+          hint={
+            bio().available
+              ? "开启后可以不用输密码，直接验证指纹进入"
+              : "这台手机没有录入指纹或人脸"
+          }
+          onClick={() => {
+            if (!bio().available) {
+              props.say("这台手机不支持生物识别");
+              return;
+            }
+            if (bio().enabled) {
+              void run(async () => {
+                await api.bioDisable();
+                setBio(await api.bioStatus());
+              }, "已关闭");
+            } else {
+              void run(async () => {
+                const key = await api.exportKey();
+                await api.bioEnable(key);
+                setBio(await api.bioStatus());
+              }, "已开启");
+            }
+          }}
+        />
+      </Group>
+
+      <Group label="存储">
+        <Row
+          label="私密视频"
+          value={`${storage()?.vaultCount ?? props.snap.entries.length} 个 · ${formatSize(
+            storage()?.vaultBytes ?? props.snap.entries.reduce((a, b) => a + b.size, 0),
+          )}`}
+        />
+        <Row
+          label="缓存"
+          hint="解密播放、抽帧留下的临时文件"
+          value={formatSize(storage()?.cacheBytes ?? 0)}
+        />
+        <Row
+          label="清理缓存"
+          hint="不影响已隐藏的视频"
+          onClick={() =>
+            void run(async () => {
+              await api.clearCache();
+              setStorage(await api.storageInfo());
+            }, "缓存已清理")
+          }
+        />
+      </Group>
+
+      <div class="px-5 pt-8 text-center text-[11px] leading-5 text-white/20">
+        VidHush 0.2.0
+        <br />
+        后缀 .vhush · 文件仍在你自己手机里
+      </div>
     </div>
   );
 }
