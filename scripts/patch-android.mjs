@@ -192,15 +192,24 @@ ${activity.slice(idx)}`;
 }
 
 // ---------- Gradle 仓库镜像（规避 Maven Central 429 限流） ----------
-const mirrors = `    maven { url = uri("https://maven.aliyun.com/repository/public") }
+const mirrorsKotlin = `    maven { url = uri("https://maven.aliyun.com/repository/public") }
     maven { url = uri("https://maven.aliyun.com/repository/google") }
     maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
 `;
+const mirrorsGroovy = `    maven { url 'https://maven.aliyun.com/repository/public' }
+    maven { url 'https://maven.aliyun.com/repository/google' }
+    maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
+`;
 const gradleFiles = [
+  "settings.gradle",
   "settings.gradle.kts",
+  "build.gradle",
   "build.gradle.kts",
+  "app/build.gradle",
   "app/build.gradle.kts",
+  "buildSrc/settings.gradle",
   "buildSrc/settings.gradle.kts",
+  "buildSrc/build.gradle",
   "buildSrc/build.gradle.kts",
 ]
   .map((f) => path.join(GEN, f))
@@ -209,6 +218,7 @@ for (const f of gradleFiles) {
   let text = fs.readFileSync(f, "utf8");
   if (text.includes("aliyun")) continue;
   let changed = false;
+  const mirrors = f.endsWith(".kts") ? mirrorsKotlin : mirrorsGroovy;
   text = text.replace(/repositories\s*\{/g, (m) => {
     changed = true;
     return m + "\n" + mirrors;
