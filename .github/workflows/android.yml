@@ -75,6 +75,21 @@ jobs:
           find src-tauri/gen/android -name "*.apk" -exec cp {} out/ \;
           ls -lh out
 
+      - name: Sign APK
+        run: |
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          SRC=$(find out -name "*unsigned.apk" | head -1)
+          if [ -z "$SRC" ]; then SRC=$(find out -name "*.apk" | head -1); fi
+          echo "signing $SRC"
+          "$BT/zipalign" -f -p 4 "$SRC" out/aligned.apk
+          "$BT/apksigner" sign \
+            --ks android/vidhush.p12 --ks-type PKCS12 \
+            --ks-pass pass:vidhush2026 --key-pass pass:vidhush2026 \
+            --out out/VidHush-release.apk out/aligned.apk
+          rm -f out/aligned.apk "$SRC"
+          "$BT/apksigner" verify --print-certs out/VidHush-release.apk | head -5
+          ls -lh out
+
       - uses: actions/upload-artifact@v4
         with:
           name: vidhush-apk
