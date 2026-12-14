@@ -58,8 +58,8 @@ jobs:
       - name: Patch Android manifest & activity
         run: node scripts/patch-android.mjs
 
-      - name: Build APK (debug, signed with debug key)
-        run: pnpm tauri android build --debug --apk --target aarch64
+      - name: Build APK (release)
+        run: pnpm tauri android build --apk --target aarch64
 
       - name: Collect artifacts
         run: |
@@ -69,6 +69,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: vidhush-debug-apk
+          name: vidhush-apk
           path: out/*.apk
           if-no-files-found: error

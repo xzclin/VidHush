@@ -4,7 +4,7 @@
 
 VidHush 是一款 Android 视频私密工具：把视频的后缀改成只有本应用识别的 `.vhush`，或直接做 AES-256 加密，按分类整理，在应用内查看/播放，随时解除私密还原原文件。
 
-基于 **Tauri v2 + React + Rust**，APK 由 GitHub Actions 构建。
+基于 **Tauri v2 + SolidJS + Tailwind CSS + Rust**，APK 由 GitHub Actions 构建。
 
 ## 功能
 
@@ -19,7 +19,7 @@ VidHush 是一款 Android 视频私密工具：把视频的后缀改成只有本
 ## 目录结构
 
 ```
-src/                  React 界面（列表 / 添加 / 播放 / 设置）
+src/                  SolidJS 界面（列表 / 添加 / 播放 / 设置）
 src/lib/api.ts        invoke 封装与类型
 src-tauri/src/lib.rs  Rust 后端：扫描、改名、加密、分类索引
 scripts/patch-android.mjs  给生成的 Android 工程打权限补丁
@@ -38,7 +38,7 @@ pnpm tauri android dev
 
 ## 构建 APK
 
-推送到 `main` 后 GitHub Actions 自动构建，产物在 Actions → `vidhush-debug-apk`。
+推送到 `main` 后 GitHub Actions 自动构建，产物在 Actions → `vidhush-apk`。
 
 也可以在装好 Android SDK/NDK 的机器上：
 
@@ -46,10 +46,10 @@ pnpm tauri android dev
 pnpm install
 pnpm tauri android init
 node scripts/patch-android.mjs
-pnpm tauri android build --debug --apk --target aarch64
+pnpm tauri android build --apk --target aarch64
 ```
 
-产出的 debug APK 用 debug 证书签名，可直接安装（需要允许「安装未知来源应用」）。
+产出的 APK 用 debug 证书签名，可直接安装（需要允许「安装未知来源应用」）。
 
 ## 权限说明
 
