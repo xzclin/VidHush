@@ -376,7 +376,7 @@ export function SettingsPage(props: {
       </Group>
 
       <div class="px-5 pt-8 text-center text-[11px] leading-5 text-white/20">
-        VidHush 0.2.4
+        VidHush 0.2.5
         <br />
         后缀 .vhush · 文件仍在你自己手机里
       </div>

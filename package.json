@@ -1,7 +1,7 @@
 {
   "name": "vidhush",
   "private": true,
-  "version": "0.2.4",
+  "version": "0.2.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -16,6 +16,7 @@
     "solid-js": "^1.9.21"
   },
   "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/cli": "^2",
     "tailwindcss": "^4.3.5",
