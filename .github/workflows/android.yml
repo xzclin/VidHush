@@ -3,12 +3,16 @@ name: build-android
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   apk:
@@ -98,3 +102,36 @@ jobs:
           name: vidhush-apk
           path: out/*.apk
           if-no-files-found: error
+
+  release:
+    needs: apk
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: vidhush-apk
+          path: release
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          test "$version" != "$GITHUB_REF_NAME"
+          test -f release/VidHush-release.apk
+          mv release/VidHush-release.apk "release/VidHush-${version}.apk"
+          (cd release && sha256sum "VidHush-${version}.apk" > SHA256SUMS.txt)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              "release/VidHush-${version}.apk" release/SHA256SUMS.txt --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              "release/VidHush-${version}.apk" release/SHA256SUMS.txt \
+              --title "VidHush ${GITHUB_REF_NAME}" \
+              --generate-notes --verify-tag --latest
+          fi
