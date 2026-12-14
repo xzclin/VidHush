@@ -52,10 +52,13 @@ jobs:
       - name: Install frontend deps
         run: pnpm install --frozen-lockfile
 
+      - name: Check cover requests and cache clearing
+        run: pnpm test:covers
+
       - name: Init Android project
         run: pnpm tauri android init --ci
 
-      - name: Patch Android manifest & activity
+      - name: Patch Android manifest, activity & launcher icons
         run: node scripts/patch-android.mjs
 
       - name: Build APK (release)

@@ -1,50 +1,46 @@
 import { invoke } from "@tauri-apps/api/core";
+import { createSignal } from "solid-js";
+import { errText, type Entry } from "./api";
 
-const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-
-const cache = new Map<string, string>();
-let lastError = "";
-
-/** 最近一次抽帧失败的原因，设置页里展示用 */
-export function thumbError(): string {
-  return lastError;
+const native = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export const [thumbError, setThumbError] = createSignal("");
+const frames = new Map<string, string>(); // Browser demo assets only; never vault data.
+export const demoThumbBytes = () => [...frames.values()].reduce((n, url) => n + atob(url.split(",")[1]).length, 0);
+let generation = 0;
+let tail: Promise<unknown> = Promise.resolve();
+function enqueue<T>(work: () => Promise<T>) {
+  const task = tail.then(work);
+  tail = task.catch(() => {});
+  return task;
 }
-const pending = new Map<string, Promise<string | undefined>>();
 
-/** 取视频首帧当封面；加密文件和浏览器演示模式返回 undefined */
-export function getThumb(path: string, encrypted: boolean): Promise<string | undefined> {
-  if (!inTauri || encrypted) return Promise.resolve(undefined);
-  const hit = cache.get(path);
-  if (hit) return Promise.resolve(hit);
-  const inflight = pending.get(path);
-  if (inflight) return inflight;
-
-  const job = (async () => {
+// Only visible cards keep a decrypted JPEG in JS. Native disk cache handles all reuse.
+export function loadCover(entry: Entry, wanted: () => boolean) {
+  const version = generation;
+  return enqueue(async () => {
+    if (!wanted() || version !== generation) return;
     try {
-      const res = await invoke<{ dataUrl: string }>("plugin:thumbnail|generate", {
-        path,
-        timeMs: 800,
-      });
-      if (res?.dataUrl) {
-        cache.set(path, res.dataUrl);
-        return res.dataUrl;
-      }
-      return undefined;
+      const image = native ? await invoke<string>("get_thumbnail", { path: entry.path })
+        : entry.demoUrl ? await captureFrame(entry.demoUrl) : undefined;
+      if (!image) throw new Error("无法读取视频画面");
+      if (wanted() && version === generation) return image;
     } catch (e) {
-      lastError = typeof e === "string" ? e : JSON.stringify(e ?? "");
-      return undefined;
-    } finally {
-      pending.delete(path);
+      if (wanted() && version === generation) setThumbError(errText(e));
     }
-  })();
-  pending.set(path, job);
-  return job;
+  });
 }
 
-const frames = new Map<string, string>();
+export function clearCoverCache() {
+  ++generation; // Skip queued, now stale requests, and finish any active write before clearing.
+  return enqueue(async () => {
+    if (native) await invoke<number>("clear_thumbnail_cache");
+    frames.clear();
+    setThumbError("");
+  });
+}
 
 /** 浏览器演示模式：用 <video> + canvas 现抽一帧当封面 */
-export function captureFrame(url: string): Promise<string | undefined> {
+function captureFrame(url: string): Promise<string | undefined> {
   const hit = frames.get(url);
   if (hit) return Promise.resolve(hit);
   return new Promise((resolve) => {
@@ -53,6 +49,8 @@ export function captureFrame(url: string): Promise<string | undefined> {
     const finish = (data?: string) => {
       if (settled) return;
       settled = true;
+      window.clearTimeout(timer);
+      video.onloadeddata = video.onseeked = video.onerror = null;
       video.removeAttribute("src");
       video.load();
       if (data) frames.set(url, data);
@@ -84,8 +82,9 @@ export function captureFrame(url: string): Promise<string | undefined> {
       }
     };
     video.onerror = () => finish();
-    window.setTimeout(() => finish(), 8000);
-    video.src = url;
+    const timer = window.setTimeout(() => finish(), 8000);
+    video.src = !video.canPlayType('video/mp4; codecs="avc1.42E01E"') && /^\/demo\/clip-(1|3|4)\.mp4$/.test(url)
+      ? url.replace(/\.mp4$/, ".cover.webm") : url;
   });
 }
 

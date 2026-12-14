@@ -1,3 +1,5 @@
+mod thumbnail;
+
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use pbkdf2::pbkdf2_hmac;
@@ -155,6 +157,7 @@ pub struct StorageInfo {
     pub vault_bytes: u64,
     pub vault_count: usize,
     pub cache_bytes: u64,
+    pub thumbnail_bytes: u64,
 }
 
 #[derive(Serialize, Clone)]
@@ -170,6 +173,7 @@ pub struct Snapshot {
 pub struct AppState {
     pub dir: PathBuf,
     pub cache: PathBuf,
+    pub(crate) covers: thumbnail::Covers,
     pub data: Mutex<Data>,
     pub key: Mutex<Option<[u8; 32]>>,
 }
@@ -532,7 +536,24 @@ fn encrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, St
 
 fn decrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, String> {
     let input = File::open(src).map_err(|e| format!("打开失败: {}", e))?;
-    let mut reader = BufReader::with_capacity(CHUNK, input);
+    let target = free_path(dst);
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let output = File::create_new(&target).map_err(|e| format!("创建失败: {}", e))?;
+    // Do not retain a partial plaintext output on authentication or I/O failure.
+    if let Err(e) = decrypt_into(input, output, master, 64 * 1024 * 1024, || true) {
+        let _ = fs::remove_file(&target);
+        return Err(e);
+    }
+    Ok(target)
+}
+
+/// Stream the existing VHUSH1 format into a caller-owned output (including anonymous files).
+fn decrypt_into(
+    input: File, output: File, master: &[u8; 32], max_chunk: usize, active: impl Fn() -> bool,
+) -> Result<(), String> {
+    let mut reader = BufReader::new(input);
     let mut header = [0u8; HEADER_LEN];
     reader
         .read_exact(&mut header)
@@ -551,19 +572,17 @@ fn decrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, St
         chunk
     };
 
+    if chunk > max_chunk {
+        return Err("视频分块过大".into());
+    }
     let key = file_key(master, &salt);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "密钥长度错误".to_string())?;
 
-    let target = free_path(dst);
-    if let Some(parent) = target.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let output = File::create(&target).map_err(|e| format!("创建失败: {}", e))?;
-    let mut writer = BufWriter::with_capacity(chunk, output);
-
+    let mut writer = BufWriter::new(output);
     let mut buf = vec![0u8; chunk + 16];
     let mut index: u64 = 0;
     loop {
+        if !active() { return Err("解锁状态已变化".into()); }
         let mut filled = 0usize;
         let want = chunk + 16;
         while filled < want {
@@ -597,7 +616,7 @@ fn decrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, St
         }
     }
     writer.flush().map_err(|_| "密钥长度错误".to_string())?;
-    Ok(target)
+    Ok(())
 }
 
 fn is_encrypted_file(path: &Path) -> bool {
@@ -630,7 +649,7 @@ fn bootstrap(state: State<'_, AppState>) -> Result<Snapshot, String> {
     } else {
         data.settings.player.clone()
     };
-    let locked = mode == "aes" && take_key(&state).is_none();
+    let locked = (mode == "aes" || !data.settings.key_hash.is_empty()) && take_key(&state).is_none();
     let settings = PublicSettings {
         mode,
         player,
@@ -750,6 +769,7 @@ fn unlock_with_key(state: State<'_, AppState>, key_hex: String) -> Result<bool, 
 
 #[tauri::command]
 fn lock(state: State<'_, AppState>) -> Result<(), String> {
+    state.covers.invalidate();
     *take_key(&state) = None;
     Ok(())
 }
@@ -1029,6 +1049,7 @@ fn storage_info(state: State<'_, AppState>) -> StorageInfo {
         vault_bytes: entries.iter().map(|e| e.size).sum(),
         vault_count: entries.len(),
         cache_bytes: dir_size(&state.cache),
+        thumbnail_bytes: state.covers.bytes(),
     }
 }
 
@@ -1119,7 +1140,7 @@ pub fn run() {
             tauri::plugin::Builder::<tauri::Wry, ()>::new("thumbnail")
                 .setup(|_app, _api| {
                     #[cfg(target_os = "android")]
-                    _api.register_android_plugin("com.vidhush.app", "ThumbnailPlugin")?;
+                    _app.manage(thumbnail::NativeThumbnail(_api.register_android_plugin("com.vidhush.app", "ThumbnailPlugin")?));
                     Ok(())
                 })
                 .build(),
@@ -1143,10 +1164,10 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
-            let fallback = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| PathBuf::from("."));
+            let fallback = app.path().app_data_dir()?;
+            // app_data_dir on Android is Context.dataDir. no_backup is internal
+            // and excluded from Android Auto Backup; never fall back to shared storage.
+            let covers = thumbnail::Covers::new(fallback.join("no_backup/vidhush-covers-v1"));
             let public = store_dir();
             let dir = match fs::create_dir_all(&public) {
                 Ok(_) => {
@@ -1172,6 +1193,7 @@ pub fn run() {
             app.manage(AppState {
                 dir,
                 cache,
+                covers,
                 data: Mutex::new(data),
                 key: Mutex::new(None),
             });
@@ -1196,6 +1218,8 @@ pub fn run() {
             delete_category,
             storage_info,
             clear_cache,
+            thumbnail::get_thumbnail,
+            thumbnail::clear_thumbnail_cache,
             prepare_play,
             finish_play
         ])

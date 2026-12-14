@@ -4,6 +4,9 @@
 // 幂等：重复执行不会重复插入。
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 
 const GEN = path.resolve("src-tauri/gen/android");
 const MARK = "VIDHUSH_PATCH";
@@ -31,6 +34,32 @@ if (!manifestPath) {
   process.exit(1);
 }
 let manifest = fs.readFileSync(manifestPath, "utf8");
+
+// init installs the Tauri template's mipmaps. Generate from the approved PNG
+// after init, isolating the CLI's desktop/iOS outputs from the checkout.
+const logo = path.resolve("brand/logo-gradient.png");
+const res = path.join(path.dirname(manifestPath), "res");
+const tempRoot = fs.realpathSync(os.tmpdir());
+const temp = fs.mkdtempSync(path.join(tempRoot, "vidhush-icons-"));
+try {
+  const cli = createRequire(import.meta.url).resolve("@tauri-apps/cli/tauri.js");
+  const out = path.join(temp, "icons");
+  execFileSync(process.execPath, [cli, "icon", logo, "--output", out], { stdio: "inherit" });
+  fs.cpSync(path.join(out, "android"), res, { recursive: true });
+  const adaptive = path.join(res, "mipmap-anydpi-v26");
+  fs.copyFileSync(path.join(adaptive, "ic_launcher.xml"), path.join(adaptive, "ic_launcher_round.xml"));
+} finally {
+  if (fs.realpathSync(temp) === temp && path.dirname(temp) === tempRoot && path.basename(temp).startsWith("vidhush-icons-")) {
+    fs.rmSync(temp, { recursive: true });
+  }
+}
+const applicationTag = /<application\b[^>]*>/;
+if (!applicationTag.test(manifest)) throw new Error("[patch] 清单缺少 application");
+manifest = manifest.replace(applicationTag, (tag) => tag
+  .replace(/\s+android:(?:icon|roundIcon)\s*=\s*(?:"[^"]*"|'[^']*')/g, "")
+  .replace("<application", '<application\n        android:icon="@mipmap/ic_launcher"\n        android:roundIcon="@mipmap/ic_launcher_round"'));
+fs.writeFileSync(manifestPath, manifest);
+console.log("[patch] 已从品牌原图生成 Android 启动图标（含 round / adaptive）:", logo);
 if (!manifest.includes("MANAGE_EXTERNAL_STORAGE")) {
   const perms = `
     <!-- ${MARK}: VidHush 需要直接对 /sdcard 下的视频改名 -->

@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createResource, createSignal, onMount } from "solid-js";
+import { For, Show, createMemo, onCleanup, createSignal, onMount } from "solid-js";
 import {
   api,
   formatSize,
@@ -8,7 +8,7 @@ import {
   type PickedVideo,
   type Snapshot,
 } from "./lib/api";
-import { captureFrame, fallbackGradient, getThumb } from "./lib/thumbs";
+import { fallbackGradient, loadCover } from "./lib/thumbs";
 import {
   IconBack,
   IconCheck,
@@ -512,18 +512,40 @@ export default function App() {
   );
 }
 
+// The same viewport-aware loader is used by list rows and album tiles. Leaving
+// the viewport releases the data URL and invalidates any queued/late result.
+function useCover(entry: Entry) {
+  let element!: HTMLElement;
+  let ticket = 0;
+  const [thumb, setThumb] = createSignal<string>();
+  const [status, setStatus] = createSignal("");
+  onMount(() => {
+    const request = (visible: boolean) => {
+      const id = ++ticket;
+      setThumb(undefined);
+      setStatus(visible ? "正在读取封面" : "");
+      if (visible) void loadCover(entry, () => ticket === id).then(image => {
+        if (ticket !== id) return;
+        setThumb(image);
+        setStatus(image ? "" : "暂无封面");
+      });
+    };
+    const observer = typeof IntersectionObserver !== "undefined" ? new IntersectionObserver(
+      ([item]) => request(item.isIntersecting), { rootMargin: "160px" },
+    ) : null;
+    if (observer) observer.observe(element); else request(true);
+    onCleanup(() => { ++ticket; observer?.disconnect(); });
+  });
+  return { thumb, status, ref: (node: HTMLElement) => { element = node; } };
+}
+
 function ListRow(props: { entry: Entry; onPlay: () => void; onMore: () => void }) {
-  const [thumb] = createResource(
-    () => props.entry.path,
-    () =>
-      props.entry.demoUrl
-        ? captureFrame(props.entry.demoUrl)
-        : getThumb(props.entry.path, props.entry.encrypted),
-  );
+  const { thumb, status, ref } = useCover(props.entry);
 
   return (
     <div class="flex items-center gap-3.5 px-5 py-2.5">
       <button
+        ref={ref} title={status()}
         class="relative h-12 w-[68px] shrink-0 overflow-hidden rounded-[10px] border border-white/[0.07]"
         style={{ background: fallbackGradient(props.entry.name) }}
         onClick={props.onPlay}
@@ -559,17 +581,12 @@ function ListRow(props: { entry: Entry; onPlay: () => void; onMore: () => void }
 }
 
 function GridCard(props: { entry: Entry; onPlay: () => void; onMore: () => void }) {
-  const [thumb] = createResource(
-    () => props.entry.path,
-    () =>
-      props.entry.demoUrl
-        ? captureFrame(props.entry.demoUrl)
-        : getThumb(props.entry.path, props.entry.encrypted),
-  );
+  const { thumb, status, ref } = useCover(props.entry);
 
   return (
     <div>
       <div
+        ref={ref}
         class="relative aspect-[4/3] w-full overflow-hidden rounded-[14px] border border-white/[0.07]"
         style={{ background: fallbackGradient(props.entry.name) }}
         onClick={props.onPlay}
@@ -582,6 +599,7 @@ function GridCard(props: { entry: Entry; onPlay: () => void; onMore: () => void 
             <Show when={props.entry.encrypted} fallback={<IconPlay size={22} />}>
               <IconKey size={22} />
             </Show>
+            <span class="absolute bottom-1.5 right-2 text-[10px] text-white/55">{status()}</span>
           </div>
         </Show>
         <div class="absolute bottom-1.5 left-2 text-[10.5px] uppercase tracking-wide text-white/55 drop-shadow">

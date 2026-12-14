@@ -3,93 +3,77 @@ package com.vidhush.app
 import android.app.Activity
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
+import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.util.Base64
 import app.tauri.annotation.Command
+import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.ByteArrayOutputStream
-import java.io.FileInputStream
+import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
-/**
- * 用系统 MediaMetadataRetriever 抽视频首帧，返回 base64 JPEG 当封面。
- * 私密文件后缀是 .vhush，部分机型按后缀识别会失败，所以补了文件描述符兜底。
- * 由 scripts/patch-android.mjs 复制进 Tauri 生成的 Android 工程。
- */
+@InvokeArg
+class FrameArgs { var fd: Int = -1 }
+
+/** Internal Rust bridge only: no paths, URLs, or caller-controlled sizes. */
 @TauriPlugin
-class ThumbnailPlugin(private val activity: Activity) : Plugin(activity) {
+class ThumbnailPlugin(activity: Activity) : Plugin(activity) {
+  private val worker = Executors.newSingleThreadExecutor()
 
   @Command
   fun generate(invoke: Invoke) {
-    val args = invoke.getArgs()
-    val path = args.getString("path")
-    val timeMs = if (args.has("timeMs")) args.getLong("timeMs") else 800L
-    val width = if (args.has("width")) args.getInteger("width", 360) else 360
-
-    // 抽帧比较重，放后台线程，避免卡主线程
-    Thread {
-      if (path.isEmpty()) {
-        invoke.reject("empty path")
-        return@Thread
-      }
-      var retriever: MediaMetadataRetriever? = null
+    val fd = invoke.parseArgs(FrameArgs::class.java).fd
+    if (fd < 0) { invoke.reject("无效的视频文件描述符"); return }
+    worker.execute {
       try {
-        var bmp: Bitmap? = null
-
-        // 方式一：直接给路径
-        try {
-          retriever = MediaMetadataRetriever()
-          retriever.setDataSource(path)
-          bmp = frameAt(retriever, timeMs)
-        } catch (e: Exception) {
-          bmp = null
-        }
-
-        // 方式二：用文件描述符（对未知后缀最稳）
-        if (bmp == null) {
+        // fromFd duplicates rather than adopting Rust's descriptor. It works
+        // for renamed files and anonymous, privately decrypted video alike.
+        val jpeg = ParcelFileDescriptor.fromFd(fd).use { owned ->
+          val r = MediaMetadataRetriever()
           try {
-            retriever?.release()
-          } catch (e: Exception) {
-            // ignore
-          }
-          retriever = MediaMetadataRetriever()
-          val fd = FileInputStream(path).fd
-          retriever.setDataSource(fd)
-          bmp = frameAt(retriever, timeMs)
+            r.setDataSource(owned.fileDescriptor)
+            encodeFrame(r)
+          } finally { r.release() }
         }
-
-        if (bmp == null) {
-          invoke.reject("该视频抽不到封面")
-          return@Thread
-        }
-
-        val w = if (bmp.width > width) width else bmp.width
-        val ratio = w.toFloat() / bmp.width.toFloat()
-        val h = (bmp.height * ratio).toInt().coerceAtLeast(1)
-        val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
-        val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
-
         val ret = JSObject()
-        ret.put("dataUrl", "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+        ret.put("jpeg", Base64.encodeToString(jpeg, Base64.NO_WRAP))
         invoke.resolve(ret)
       } catch (e: Exception) {
-        invoke.reject(e.message ?: "thumbnail failed")
-      } finally {
-        try {
-          retriever?.release()
-        } catch (e: Exception) {
-          // ignore
-        }
+        invoke.reject(e.message ?: "该视频无法抽取封面")
+      } catch (e: OutOfMemoryError) {
+        invoke.reject("内存不足，无法生成封面")
       }
-    }.start()
+    }
   }
 
-  private fun frameAt(r: MediaMetadataRetriever, timeMs: Long): Bitmap? {
-    var frame = r.getFrameAtTime(timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-    if (frame == null) frame = r.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-    if (frame == null) frame = r.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST)
-    return frame
+  private fun encodeFrame(r: MediaMetadataRetriever): ByteArray {
+    val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+    val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+    require(w > 0 && h > 0) { "无法识别视频尺寸" }
+    // Rotation is handled by MediaMetadataRetriever. A square bound keeps both
+    // portrait and landscape frames small; the scaled API preserves aspect.
+    fun at(us: Long): Bitmap? = if (Build.VERSION.SDK_INT >= 27) {
+      r.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 360, 360)
+    } else {
+      // No native scaled decode before 27. Don't allocate an unbounded 4K/8K frame.
+      require(w.toLong() * h <= 2_100_000L) { "此 Android 版本不支持该分辨率的封面" }
+      r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+    }
+    val frame = at(800_000L) ?: at(0L) ?: error("未找到视频帧")
+    try {
+      val ratio = minOf(1.0, 360.0 / maxOf(frame.width, frame.height))
+      val small = if (ratio == 1.0) frame else Bitmap.createScaledBitmap(frame,
+        (frame.width * ratio).roundToInt().coerceAtLeast(1),
+        (frame.height * ratio).roundToInt().coerceAtLeast(1), true)
+      try {
+        val out = ByteArrayOutputStream()
+        check(small.compress(Bitmap.CompressFormat.JPEG, 72, out) && out.size() <= 256 * 1024) { "封面编码失败" }
+        return out.toByteArray()
+      } finally { if (small !== frame) small.recycle() }
+    } finally { frame.recycle() }
   }
 }

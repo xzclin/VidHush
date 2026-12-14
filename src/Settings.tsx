@@ -9,7 +9,7 @@ import {
   type StorageInfo,
 } from "./lib/api";
 import { IconChevron, IconPlus, IconTrash } from "./icons";
-import { thumbError } from "./lib/thumbs";
+import { clearCoverCache, thumbError } from "./lib/thumbs";
 
 function Group(props: { label?: string; children: any }) {
   return (
@@ -88,6 +88,7 @@ export function SettingsPage(props: {
   const [vaultOpen, setVaultOpen] = createSignal(false);
   const [vaultInput, setVaultInput] = createSignal(props.snap.settings.vaultDir);
   const [storage, setStorage] = createSignal<StorageInfo | null>(null);
+  const [clearing, setClearing] = createSignal(false);
   const [players, setPlayers] = createSignal<PlayerApp[]>([]);
   const [playerSheet, setPlayerSheet] = createSignal(false);
   const [bio, setBio] = createSignal<BioStatus>({ available: false, enabled: false });
@@ -356,27 +357,39 @@ export function SettingsPage(props: {
           )}`}
         />
         <Row
-          label="缓存"
-          hint="解密播放、抽帧留下的临时文件"
+          label="播放临时文件"
+          hint="播放时临时解密的视频"
           value={formatSize(storage()?.cacheBytes ?? 0)}
+        />
+        <Row label="封面缓存" hint="加密保存在应用内，下次浏览无需重新截取" value={storage() ? formatSize(storage()!.thumbnailBytes) : "—"} />
+        <Row label={clearing() ? "正在清理封面…" : "清理封面缓存"}
+          hint="只删除封面，下次浏览时重新生成"
+          onClick={() => {
+            if (clearing()) return;
+            setClearing(true);
+            void run(async () => {
+              await clearCoverCache();
+              setStorage(await api.storageInfo());
+            }, "封面缓存已清理").finally(() => setClearing(false));
+          }}
         />
         <Show when={thumbError()}>
           <Row label="封面诊断" hint={thumbError()} />
         </Show>
         <Row
-          label="清理缓存"
+          label="清理播放临时文件"
           hint="不影响已隐藏的视频"
           onClick={() =>
             void run(async () => {
               await api.clearCache();
               setStorage(await api.storageInfo());
-            }, "缓存已清理")
+            }, "播放临时文件已清理")
           }
         />
       </Group>
 
       <div class="px-5 pt-8 text-center text-[11px] leading-5 text-white/20">
-        VidHush 0.2.5
+        VidHush 0.2.6
         <br />
         后缀 .vhush · 文件仍在你自己手机里
       </div>

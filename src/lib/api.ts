@@ -1,4 +1,5 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { demoThumbBytes } from "./thumbs";
 
 export type Category = { id: string; name: string };
 export type Entry = {
@@ -47,7 +48,7 @@ export type PickedVideo = {
 };
 export type BioStatus = { available: boolean; enabled: boolean };
 export type PlayerApp = { package: string; label: string };
-export type StorageInfo = { vaultBytes: number; vaultCount: number; cacheBytes: number };
+export type StorageInfo = { vaultBytes: number; vaultCount: number; cacheBytes: number; thumbnailBytes: number };
 
 /** 浏览器里跑（pnpm dev）时用假数据，方便预览界面 */
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -104,6 +105,7 @@ const demo = {
       category: "c1",
       addedAt: Math.floor(Date.now() / 1000) - 3 * 86400,
       encrypted: true,
+      demoUrl: "/demo/clip-3.mp4",
       originDir: "/storage/emulated/0/Download",
     },
     {
@@ -127,6 +129,7 @@ const demo = {
       category: "c2",
       addedAt: Math.floor(Date.now() / 1000) - 14 * 86400,
       encrypted: true,
+      demoUrl: "/demo/clip-4.mp4",
       originDir: "/storage/emulated/0/Movies",
     },
   ] as Entry[],
@@ -366,6 +369,7 @@ export const api = {
         vaultBytes: demo.entries.reduce((a, b) => a + b.size, 0),
         vaultCount: demo.entries.length,
         cacheBytes: 0,
+        thumbnailBytes: demoThumbBytes(),
       };
     }
     return invoke<StorageInfo>("storage_info");
