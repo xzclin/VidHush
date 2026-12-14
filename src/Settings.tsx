@@ -9,6 +9,7 @@ import {
   type StorageInfo,
 } from "./lib/api";
 import { IconChevron, IconPlus, IconTrash } from "./icons";
+import { thumbError } from "./lib/thumbs";
 
 function Group(props: { label?: string; children: any }) {
   return (
@@ -359,6 +360,9 @@ export function SettingsPage(props: {
           hint="解密播放、抽帧留下的临时文件"
           value={formatSize(storage()?.cacheBytes ?? 0)}
         />
+        <Show when={thumbError()}>
+          <Row label="封面诊断" hint={thumbError()} />
+        </Show>
         <Row
           label="清理缓存"
           hint="不影响已隐藏的视频"
@@ -372,7 +376,7 @@ export function SettingsPage(props: {
       </Group>
 
       <div class="px-5 pt-8 text-center text-[11px] leading-5 text-white/20">
-        VidHush 0.2.3
+        VidHush 0.2.4
         <br />
         后缀 .vhush · 文件仍在你自己手机里
       </div>

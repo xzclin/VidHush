@@ -3,6 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 const cache = new Map<string, string>();
+let lastError = "";
+
+/** 最近一次抽帧失败的原因，设置页里展示用 */
+export function thumbError(): string {
+  return lastError;
+}
 const pending = new Map<string, Promise<string | undefined>>();
 
 /** 取视频首帧当封面；加密文件和浏览器演示模式返回 undefined */
@@ -24,7 +30,8 @@ export function getThumb(path: string, encrypted: boolean): Promise<string | und
         return res.dataUrl;
       }
       return undefined;
-    } catch {
+    } catch (e) {
+      lastError = typeof e === "string" ? e : JSON.stringify(e ?? "");
       return undefined;
     } finally {
       pending.delete(path);
