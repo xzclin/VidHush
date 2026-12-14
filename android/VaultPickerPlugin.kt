@@ -30,7 +30,7 @@ import java.io.ByteArrayOutputStream
 class VaultPickerPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
-  fun pickVideos(invoke: Invoke) {
+  fun pick_videos(invoke: Invoke) {
     try {
       val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
         addCategory(Intent.CATEGORY_OPENABLE)
@@ -90,7 +90,7 @@ class VaultPickerPlugin(private val activity: Activity) : Plugin(activity) {
 
   /** 列出手机里能播视频的 App */
   @Command
-  fun listPlayers(invoke: Invoke) {
+  fun list_players(invoke: Invoke) {
     try {
       val intent = Intent(Intent.ACTION_VIEW).apply { type = "video/*" }
       val resolved = activity.packageManager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
@@ -120,7 +120,7 @@ class VaultPickerPlugin(private val activity: Activity) : Plugin(activity) {
 
   /** 用指定的系统播放器打开视频 */
   @Command
-  fun openWithPlayer(invoke: Invoke) {
+  fun open_with_player(invoke: Invoke) {
     try {
       val args = invoke.getArgs()
       val path = args.getString("path")

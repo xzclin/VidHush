@@ -1,3 +1,24 @@
 fn main() {
-    tauri_build::build()
+    tauri_build::try_build(
+        tauri_build::Attributes::new()
+            .plugin(
+                "picker",
+                tauri_build::InlinedPlugin::new()
+                    .commands(&["pick_videos", "list_players", "open_with_player"])
+                    .default_permission(tauri_build::DefaultPermissionRule::AllowAllCommands),
+            )
+            .plugin(
+                "thumbnail",
+                tauri_build::InlinedPlugin::new()
+                    .commands(&["generate"])
+                    .default_permission(tauri_build::DefaultPermissionRule::AllowAllCommands),
+            )
+            .plugin(
+                "biometric",
+                tauri_build::InlinedPlugin::new()
+                    .commands(&["status", "enable", "unlock", "disable"])
+                    .default_permission(tauri_build::DefaultPermissionRule::AllowAllCommands),
+            ),
+    )
+    .expect("failed to run tauri-build");
 }

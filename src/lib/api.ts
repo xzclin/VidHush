@@ -203,7 +203,7 @@ export const api = {
         thumb: "",
       }));
     }
-    const res = await invoke<{ items: PickedVideo[] }>("plugin:picker|pickVideos");
+    const res = await invoke<{ items: PickedVideo[] }>("plugin:picker|pick_videos");
     return res?.items ?? [];
   },
   listPlayers: async (): Promise<PlayerApp[]> => {
@@ -214,12 +214,12 @@ export const api = {
         { package: "com.miui.videoplayer", label: "小米视频" },
       ];
     }
-    const res = await invoke<{ items: PlayerApp[] }>("plugin:picker|listPlayers");
+    const res = await invoke<{ items: PlayerApp[] }>("plugin:picker|list_players");
     return res?.items ?? [];
   },
   openWithPlayer: async (path: string, pkg: string): Promise<void> => {
     if (!inTauri) return;
-    return invoke<void>("plugin:picker|openWithPlayer", { path, pkg });
+    return invoke<void>("plugin:picker|open_with_player", { path, pkg });
   },
   listVideos: async (): Promise<VideoFile[]> => {
     if (!inTauri) {
