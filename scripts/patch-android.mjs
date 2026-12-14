@@ -102,3 +102,31 @@ ${activity.slice(idx)}`;
   fs.writeFileSync(activityPath, activity);
   console.log("[patch] 已写入权限引导:", activityPath);
 }
+
+// ---------- Gradle 仓库镜像（规避 Maven Central 429 限流） ----------
+const mirrors = `    maven { url = uri("https://maven.aliyun.com/repository/public") }
+    maven { url = uri("https://maven.aliyun.com/repository/google") }
+    maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+`;
+const gradleFiles = [
+  "settings.gradle.kts",
+  "build.gradle.kts",
+  "app/build.gradle.kts",
+  "buildSrc/settings.gradle.kts",
+  "buildSrc/build.gradle.kts",
+]
+  .map((f) => path.join(GEN, f))
+  .filter((f) => fs.existsSync(f));
+for (const f of gradleFiles) {
+  let text = fs.readFileSync(f, "utf8");
+  if (text.includes("aliyun")) continue;
+  let changed = false;
+  text = text.replace(/repositories\s*\{/g, (m) => {
+    changed = true;
+    return m + "\n" + mirrors;
+  });
+  if (changed) {
+    fs.writeFileSync(f, text);
+    console.log("[patch] 已加 Gradle 镜像:", path.basename(f));
+  }
+}

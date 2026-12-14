@@ -59,7 +59,15 @@ jobs:
         run: node scripts/patch-android.mjs
 
       - name: Build APK (release)
-        run: pnpm tauri android build --apk --target aarch64
+        run: |
+          for attempt in 1 2 3; do
+            if pnpm tauri android build --apk --target aarch64; then
+              exit 0
+            fi
+            echo "::warning::build attempt $attempt failed, retrying in 60s"
+            sleep 60
+          done
+          exit 1
 
       - name: Collect artifacts
         run: |
