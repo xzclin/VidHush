@@ -1,5 +1,5 @@
 import { Show, createSignal, onMount } from "solid-js";
-import { api, type BioStatus } from "./lib/api";
+import { api, errText, type BioStatus } from "./lib/api";
 import { IconLock } from "./icons";
 
 export function LockScreen(props: { say: (m: string) => void; onUnlock: () => void }) {
@@ -13,7 +13,7 @@ export function LockScreen(props: { say: (m: string) => void; onUnlock: () => vo
       if (ok) props.onUnlock();
       else props.say("指纹解锁失败，请用密码");
     } catch (e) {
-      if (!auto) props.say(String(e));
+      if (!auto) props.say(errText(e));
     }
   }
 
@@ -38,7 +38,7 @@ export function LockScreen(props: { say: (m: string) => void; onUnlock: () => vo
         props.say("密码不对");
       }
     } catch (e) {
-      props.say(String(e));
+      props.say(errText(e));
     }
   }
 

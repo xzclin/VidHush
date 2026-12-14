@@ -3,6 +3,7 @@ import {
   api,
   formatSize,
   formatTime,
+  errText,
   type Entry,
   type PickedVideo,
   type Snapshot,
@@ -73,7 +74,7 @@ export default function App() {
         setTargetCat(s.categories[0]?.id ?? "default");
       }
     } catch (e) {
-      say(String(e));
+      say(errText(e));
     }
     try {
       const a = await api.checkAccess();
@@ -111,7 +112,7 @@ export default function App() {
         say("这些视频在云端，取不到本地路径");
       }
     } catch (e) {
-      say(String(e));
+      say(errText(e));
     }
   }
 
@@ -136,7 +137,7 @@ export default function App() {
       }
       setPlaying({ entry: e, path: temp });
     } catch (err) {
-      say(String(err));
+      say(errText(err));
     }
   }
 
@@ -159,7 +160,7 @@ export default function App() {
       await refresh();
       say("已解除私密");
     } catch (err) {
-      say(String(err));
+      say(errText(err));
     }
   }
 
@@ -171,7 +172,7 @@ export default function App() {
       await refresh();
       say("已删除");
     } catch (err) {
-      say(String(err));
+      say(errText(err));
     }
   }
 
@@ -182,7 +183,7 @@ export default function App() {
       await refresh();
       say("已移动");
     } catch (err) {
-      say(String(err));
+      say(errText(err));
     }
   }
 
@@ -196,7 +197,7 @@ export default function App() {
       setScreen("vault");
       say(`已隐藏 ${n} 个`);
     } catch (err) {
-      say(String(err));
+      say(errText(err));
     }
   }
 

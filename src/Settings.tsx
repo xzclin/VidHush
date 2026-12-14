@@ -1,6 +1,7 @@
 import { For, Show, createSignal, onMount } from "solid-js";
 import {
   api,
+  errText,
   formatSize,
   type BioStatus,
   type PlayerApp,
@@ -111,7 +112,7 @@ export function SettingsPage(props: {
       props.say(ok);
       props.onChanged();
     } catch (e) {
-      props.say(String(e));
+      props.say(errText(e));
     }
   }
 

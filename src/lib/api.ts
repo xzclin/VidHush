@@ -398,6 +398,23 @@ export const api = {
   src: (path: string) => (inTauri ? convertFileSrc(path) : path),
 };
 
+/** 把 Tauri 抛出的各种形态的错误变成人能读的文字 */
+export function errText(e: unknown): string {
+  if (typeof e === "string") return e;
+  if (e instanceof Error) return e.message;
+  if (e && typeof e === "object") {
+    const anyObj = e as Record<string, unknown>;
+    if (typeof anyObj.message === "string") return anyObj.message;
+    try {
+      const s = JSON.stringify(e);
+      if (s && s !== "{}") return s;
+    } catch {
+      /* ignore */
+    }
+  }
+  return String(e);
+}
+
 export function formatSize(bytes: number): string {
   if (!bytes) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
