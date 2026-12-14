@@ -102,7 +102,7 @@ class BiometricPlugin(private val activity: Activity) : Plugin(activity) {
       val cipher = Cipher.getInstance("AES/GCM/NoPadding")
       cipher.init(Cipher.ENCRYPT_MODE, key)
 
-      prompt(invoke) { done ->
+      prompt(invoke, cipher) { done ->
         try {
           val encrypted = done.doFinal(secret)
           val iv = done.iv
@@ -143,7 +143,7 @@ class BiometricPlugin(private val activity: Activity) : Plugin(activity) {
       val cipher = Cipher.getInstance("AES/GCM/NoPadding")
       cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
 
-      prompt(invoke) { done ->
+      prompt(invoke, cipher) { done ->
         try {
           val secret = done.doFinal(data)
           val ret = JSObject()
@@ -170,7 +170,7 @@ class BiometricPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
-  private fun prompt(invoke: Invoke, onSuccess: (Cipher) -> Unit) {
+  private fun prompt(invoke: Invoke, cipher: Cipher, onSuccess: (Cipher) -> Unit) {
     val host = activity
     if (host !is FragmentActivity) {
       invoke.reject("当前界面不支持生物识别")
@@ -202,6 +202,6 @@ class BiometricPlugin(private val activity: Activity) : Plugin(activity) {
       .setNegativeButtonText("用密码")
       .setConfirmationRequired(false)
       .build()
-    host.runOnUiThread { prompt.authenticate(info) }
+    host.runOnUiThread { prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher)) }
   }
 }

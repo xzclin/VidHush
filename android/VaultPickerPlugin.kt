@@ -88,6 +88,16 @@ class VaultPickerPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  // 兼容旧前端包的命令名
+  @Command
+  fun pickVideos(invoke: Invoke) = pick_videos(invoke)
+
+  @Command
+  fun listPlayers(invoke: Invoke) = list_players(invoke)
+
+  @Command
+  fun openWithPlayer(invoke: Invoke) = open_with_player(invoke)
+
   /** 列出手机里能播视频的 App */
   @Command
   fun list_players(invoke: Invoke) {

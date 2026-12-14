@@ -178,6 +178,23 @@ const base64ToHex = (b64: string): string => {
   return out;
 };
 
+
+/** 调插件命令；命令名在 snake_case / camelCase 之间自动重试，兼容旧前端包 */
+async function invokePlugin<T>(plugin: string, cmd: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return await invoke<T>(`plugin:${plugin}|${cmd}`, args);
+  } catch (e) {
+    const msg = typeof e === "string" ? e : JSON.stringify(e ?? "");
+    if (/No command/i.test(msg)) {
+      const alt = cmd.includes("_")
+        ? cmd.replace(/_([a-z])/g, (_m, c: string) => c.toUpperCase())
+        : cmd.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`);
+      return await invoke<T>(`plugin:${plugin}|${alt}`, args);
+    }
+    throw e;
+  }
+}
+
 export const api = {
   bootstrap: async (): Promise<Snapshot> => {
     if (!inTauri) {
@@ -203,7 +220,7 @@ export const api = {
         thumb: "",
       }));
     }
-    const res = await invoke<{ items: PickedVideo[] }>("plugin:picker|pick_videos");
+    const res = await invokePlugin<{ items: PickedVideo[] }>("picker", "pick_videos");
     return res?.items ?? [];
   },
   listPlayers: async (): Promise<PlayerApp[]> => {
@@ -214,12 +231,12 @@ export const api = {
         { package: "com.miui.videoplayer", label: "小米视频" },
       ];
     }
-    const res = await invoke<{ items: PlayerApp[] }>("plugin:picker|list_players");
+    const res = await invokePlugin<{ items: PlayerApp[] }>("picker", "list_players");
     return res?.items ?? [];
   },
   openWithPlayer: async (path: string, pkg: string): Promise<void> => {
     if (!inTauri) return;
-    return invoke<void>("plugin:picker|open_with_player", { path, pkg });
+    return invokePlugin<void>("picker", "open_with_player", { path, pkg });
   },
   listVideos: async (): Promise<VideoFile[]> => {
     if (!inTauri) {
@@ -359,20 +376,20 @@ export const api = {
   },
   bioStatus: async (): Promise<BioStatus> => {
     if (!inTauri) return { available: false, enabled: false };
-    return invoke<BioStatus>("plugin:biometric|status");
+    return invokePlugin<BioStatus>("biometric", "status");
   },
   bioEnable: async (secretHex: string): Promise<void> => {
     if (!inTauri) return;
-    return invoke<void>("plugin:biometric|enable", { secret: hexToBase64(secretHex) });
+    return invokePlugin<void>("biometric", "enable", { secret: hexToBase64(secretHex) });
   },
   bioUnlock: async (): Promise<string> => {
     if (!inTauri) throw new Error("浏览器不支持");
-    const res = await invoke<{ secret: string }>("plugin:biometric|unlock");
+    const res = await invokePlugin<{ secret: string }>("biometric", "unlock");
     return base64ToHex(res.secret);
   },
   bioDisable: async (): Promise<void> => {
     if (!inTauri) return;
-    return invoke<void>("plugin:biometric|disable");
+    return invokePlugin<void>("biometric", "disable");
   },
   exportKey: async (): Promise<string> => invoke<string>("export_key"),
   unlockWithKey: async (keyHex: string): Promise<boolean> =>

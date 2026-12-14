@@ -4,7 +4,14 @@ fn main() {
             .plugin(
                 "picker",
                 tauri_build::InlinedPlugin::new()
-                    .commands(&["pick_videos", "list_players", "open_with_player"])
+                    .commands(&[
+                        "pick_videos",
+                        "list_players",
+                        "open_with_player",
+                        "pickVideos",
+                        "listPlayers",
+                        "openWithPlayer",
+                    ])
                     .default_permission(tauri_build::DefaultPermissionRule::AllowAllCommands),
             )
             .plugin(
