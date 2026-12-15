@@ -241,7 +241,7 @@ mod tests {
         let bytes = vec![53; CHUNK + 99];
         fs::write(&plain, &bytes).unwrap();
         let key = [6; 32];
-        let path = crate::encrypt_file(&plain, &d.path().join("movie.mp4.vhush"), &key).unwrap();
+        let path = crate::encrypt_move(&plain, &d.path().join("movie.mp4.vhush"), &key, bytes.len() as u64, &mut |_, _| {}).unwrap();
         let mut anonymous = tempfile::tempfile_in(d.path()).unwrap();
         decrypt_into(
             File::open(&path).unwrap(),
@@ -268,6 +268,6 @@ mod tests {
         assert!(
             decrypt_into(File::open(&path).unwrap(), anonymous, &key, CHUNK, || false).is_err()
         );
-        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
     }
 }

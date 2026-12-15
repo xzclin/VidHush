@@ -59,8 +59,8 @@ jobs:
       - name: Check SD volume, file identity and rename round trip
         run: bash scripts/test-file-picker.sh
 
-      - name: Check cover requests and cache clearing
-        run: pnpm test:covers
+      - name: Check cover requests, progress subscriptions and scan refresh
+        run: node --experimental-vm-modules --test scripts/test-cover-queue.mjs src/lib/progress.test.mjs
 
       - name: Init Android project
         run: pnpm tauri android init --ci

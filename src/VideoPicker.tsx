@@ -1,4 +1,5 @@
-import { For, Show, createSignal } from "solid-js";
+import { For, Show, createSignal, onCleanup } from "solid-js";
+import { hidePhaseLabel, measureHideRate, newJobId, type HideProgress } from "./lib/progress";
 import { api, errText, formatSize, type Category } from "./lib/api";
 import { mergeSystemChoices, type Choice } from "./lib/selection";
 import { DirectoryBrowser } from "./DirectoryBrowser";
@@ -13,6 +14,10 @@ export function VideoPicker(props: {
   const [browsing, setBrowsing] = createSignal(false);
   const [pending, setPending] = createSignal<"system" | "hide" | null>(null);
   const [notice, setNotice] = createSignal("");
+  const [progress, setProgress] = createSignal<HideProgress | null>(null);
+  const [rate, setRate] = createSignal<number>();
+  const lifetime = new AbortController();
+  onCleanup(() => lifetime.abort());
   const toggle = (v: Choice) => {
     const next = new Map(selected());
     if (!next.delete(v.path)) next.set(v.path, v);
@@ -35,8 +40,13 @@ export function VideoPicker(props: {
     const paths = [...selected().keys()];
     if (!paths.length || pending()) return;
     setPending("hide");
+    setProgress(null); setRate(undefined); setNotice("");
+    const speed = measureHideRate();
     try {
-      const count = await api.hide(paths, props.category);
+      const count = await api.hide(paths, props.category, newJobId(), p => {
+        setRate(speed(p)); setProgress(p);
+      }, lifetime.signal);
+      if (lifetime.signal.aborted) return;
       if (count === paths.length) { props.onHidden(count); return; }
       if (count > 0) setSelected(new Map()); // Backend returns a count, not the successful paths.
       setNotice(`已隐藏 ${count}/${paths.length} 个，${paths.length - count} 个未完成。请检查文件访问权限，从原目录重新选择。`);
@@ -60,6 +70,19 @@ export function VideoPicker(props: {
           <For each={props.categories}>{c => <option value={c.id}>{c.name}</option>}</For>
         </select><span class="text-[12px] text-white/35">隐藏后归入该分类</span>
       </div>
+      <Show when={pending() === "hide"}>
+        <section aria-label="隐藏进度" class="mx-5 mt-3 shrink-0 rounded-xl bg-white/[0.06] px-4 py-3 text-[13px]">
+          <Show when={progress()} fallback={<p role="status">正在准备文件…</p>}>{p => <>
+            <p role="status">{hidePhaseLabel(p().phase)} · {p().fileIndex} / {p().fileCount}</p>
+            <p class="truncate text-white/60">{p().fileName}</p>
+            <Show when={p().bytesTotal > 0 && p().phase !== "demo"}>
+              <progress aria-label="本批文件字节进度" class="mt-2 h-1.5 w-full accent-white" value={p().bytesDone} max={p().bytesTotal} />
+              <p class="mt-1 text-[12px] tabular-nums text-white/55">已处理 {formatSize(p().bytesDone)} / {formatSize(p().bytesTotal)}（{Math.min(100, Math.floor(100 * p().bytesDone / p().bytesTotal))}%）
+                {rate() !== undefined ? ` · ${formatSize(rate()!)}/s` : ""}</p>
+            </Show>
+          </>}</Show>
+        </section>
+      </Show>
       <main class="min-h-0 flex-1 overflow-y-auto pb-5">
         <div class="flex flex-wrap items-center gap-2 px-5 pt-4">
           <button class="flex items-center gap-2 rounded-full bg-white px-4 py-2 text-[13px] font-semibold text-black" disabled={!!pending()} onClick={() => setBrowsing(true)}>

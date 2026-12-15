@@ -1,27 +1,26 @@
 mod thumbnail;
 mod video_browser;
+mod vault_recovery;
+mod scan_command;
 mod file_transfer;
-use file_transfer::{free_path, move_file, finish_transfer};
+use file_transfer::{free_path, move_file};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+mod crypto;
+use crypto::{MAGIC, CHUNK, encrypt_move, decrypt_file, decrypt_into};
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// 私密后缀：`movie.mp4` -> `movie.mp4.vhush`
 pub const VAULT_EXT: &str = "vhush";
-const MAGIC: &[u8; 8] = b"VHUSH1\x00\x00";
-const HEADER_LEN: usize = 32; // magic 8 + salt 16 + nonce_prefix 4 + chunk 4
-const CHUNK: usize = 4 * 1024 * 1024;
 const PBKDF2_ROUNDS: u32 = 120_000;
 
 const MAX_SCAN_DEPTH: usize = 4;
@@ -255,8 +254,13 @@ fn load_data(dir: &Path) -> Data {
 
 fn save_data(dir: &Path, data: &Data) -> Result<(), String> {
     let file = dir.join("vidhush.json");
-    let text = serde_json::to_string_pretty(data).map_err(|_| "密钥长度错误".to_string())?;
-    fs::write(&file, text).map_err(|e| format!("保存索引失败: {}", e))
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| format!("创建索引失败: {e}"))?;
+    {
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        serde_json::to_writer(&mut writer, data).map_err(|e| format!("写入索引失败: {e}"))?;
+        writer.flush().map_err(|e| format!("写入索引失败: {e}"))?;
+    }
+    tmp.persist(&file).map(|_| ()).map_err(|e| format!("替换索引失败: {e}"))
 }
 
 fn is_vault_name(name: &str) -> bool {
@@ -351,7 +355,7 @@ fn to_entry(path: &Path, meta: &ItemMeta) -> Option<Entry> {
 
 fn scan_vault(data: &Data) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
 
     // 1) 索引里登记过的（卸载重装后靠这个恢复）
     for (path, meta) in data.items.iter() {
@@ -360,7 +364,7 @@ fn scan_vault(data: &Data) -> Vec<Entry> {
             continue;
         }
         if let Some(e) = to_entry(&p, meta) {
-            seen.push(path.clone());
+            seen.insert(path.clone());
             entries.push(e);
         }
     }
@@ -417,174 +421,6 @@ fn derive_key(password: &str, salt: &[u8]) -> [u8; 32] {
     key
 }
 
-fn file_key(master: &[u8; 32], salt: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(master);
-    h.update(salt);
-    let out = h.finalize();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&out[..32]);
-    key
-}
-
-fn make_nonce(prefix: &[u8; 4], index: u64) -> [u8; 12] {
-    let mut n = [0u8; 12];
-    n[..4].copy_from_slice(prefix);
-    n[4..].copy_from_slice(&index.to_be_bytes());
-    n
-}
-
-fn chunk_aad(index: u64) -> [u8; 13] {
-    let mut aad = [0u8; 13];
-    aad[..5].copy_from_slice(b"VHUSH");
-    aad[5..].copy_from_slice(&index.to_be_bytes());
-    aad
-}
-
-fn encrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, String> {
-    let mut salt = [0u8; 16];
-    let mut prefix = [0u8; 4];
-    rand::thread_rng().fill_bytes(&mut salt);
-    rand::thread_rng().fill_bytes(&mut prefix);
-    let key = file_key(master, &salt);
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "密钥长度错误".to_string())?;
-
-    let input = File::open(src).map_err(|e| format!("打开失败: {}", e))?;
-    let mut reader = BufReader::with_capacity(CHUNK, input);
-    let target = free_path(dst);
-    if let Some(parent) = target.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let output = File::create_new(&target).map_err(|e| format!("创建失败: {}", e))?;
-    let mut writer = BufWriter::with_capacity(CHUNK, output);
-
-    let mut header = [0u8; HEADER_LEN];
-    header[..8].copy_from_slice(MAGIC);
-    header[8..24].copy_from_slice(&salt);
-    header[24..28].copy_from_slice(&prefix);
-    header[28..32].copy_from_slice(&(CHUNK as u32).to_le_bytes());
-    writer.write_all(&header).map_err(|_| "密钥长度错误".to_string())?;
-
-    let mut buf = vec![0u8; CHUNK];
-    let mut index: u64 = 0;
-    loop {
-        let mut filled = 0usize;
-        while filled < CHUNK {
-            match reader.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) => return Err(format!("读取失败: {}", e)),
-            }
-        }
-        if filled == 0 {
-            break;
-        }
-        let nonce = make_nonce(&prefix, index);
-        let aad = chunk_aad(index);
-        let ct = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &buf[..filled],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| "加密失败".to_string())?;
-        writer.write_all(&ct).map_err(|_| "密钥长度错误".to_string())?;
-        index += 1;
-        if filled < CHUNK {
-            break;
-        }
-    }
-    writer.flush().map_err(|_| "密钥长度错误".to_string())?;
-    Ok(target)
-}
-
-fn decrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, String> {
-    let input = File::open(src).map_err(|e| format!("打开失败: {}", e))?;
-    let target = free_path(dst);
-    if let Some(parent) = target.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let output = File::create_new(&target).map_err(|e| format!("创建失败: {}", e))?;
-    // Do not retain a partial plaintext output on authentication or I/O failure.
-    if let Err(e) = decrypt_into(input, output, master, 64 * 1024 * 1024, || true) {
-        let _ = fs::remove_file(&target);
-        return Err(e);
-    }
-    Ok(target)
-}
-
-/// Stream the existing VHUSH1 format into a caller-owned output (including anonymous files).
-fn decrypt_into(
-    input: File, output: File, master: &[u8; 32], max_chunk: usize, active: impl Fn() -> bool,
-) -> Result<(), String> {
-    let mut reader = BufReader::new(input);
-    let mut header = [0u8; HEADER_LEN];
-    reader
-        .read_exact(&mut header)
-        .map_err(|_| "文件已损坏或未加密".to_string())?;
-    if &header[..8] != MAGIC {
-        return Err("不是 VidHush 加密文件".into());
-    }
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&header[8..24]);
-    let mut prefix = [0u8; 4];
-    prefix.copy_from_slice(&header[24..28]);
-    let chunk = u32::from_le_bytes([header[28], header[29], header[30], header[31]]) as usize;
-    let chunk = if chunk == 0 || chunk > 64 * 1024 * 1024 {
-        CHUNK
-    } else {
-        chunk
-    };
-
-    if chunk > max_chunk {
-        return Err("视频分块过大".into());
-    }
-    let key = file_key(master, &salt);
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "密钥长度错误".to_string())?;
-
-    let mut writer = BufWriter::new(output);
-    let mut buf = vec![0u8; chunk + 16];
-    let mut index: u64 = 0;
-    loop {
-        if !active() { return Err("解锁状态已变化".into()); }
-        let mut filled = 0usize;
-        let want = chunk + 16;
-        while filled < want {
-            match reader.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) => return Err(format!("读取失败: {}", e)),
-            }
-        }
-        if filled == 0 {
-            break;
-        }
-        if filled < 16 {
-            return Err("加密文件不完整".into());
-        }
-        let nonce = make_nonce(&prefix, index);
-        let aad = chunk_aad(index);
-        let pt = cipher
-            .decrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &buf[..filled],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| "解密失败：密码不对或文件被改过".to_string())?;
-        writer.write_all(&pt).map_err(|_| "密钥长度错误".to_string())?;
-        index += 1;
-        if filled < want {
-            break;
-        }
-    }
-    writer.flush().map_err(|_| "密钥长度错误".to_string())?;
-    Ok(())
-}
-
 fn is_encrypted_file(path: &Path) -> bool {
     let mut buf = [0u8; 8];
     match File::open(path) {
@@ -605,6 +441,7 @@ fn bootstrap(state: State<'_, AppState>) -> Result<Snapshot, String> {
         });
         let _ = save_data(&state.dir, &data);
     }
+    let data = { let snapshot = data.clone(); drop(data); snapshot };
     let mode = if data.settings.mode.is_empty() {
         "rename".to_string()
     } else {
@@ -710,6 +547,7 @@ fn check_access(state: State<'_, AppState>) -> Vec<RootInfo> {
 
 #[tauri::command]
 fn setup_password(state: State<'_, AppState>, password: String) -> Result<(), String> {
+    let _operation = file_operation()?;
     if password.len() < 4 {
         return Err("密码至少 4 位".into());
     }
@@ -812,102 +650,128 @@ fn update_settings(
     save_data(&state.dir, &data)
 }
 
+// Disk mutations used to be serialized by the index mutex. Keep serialization without
+// blocking progress, lock-screen changes or reads of the index while gigabytes are moved.
+static FILE_OPERATION: Mutex<()> = Mutex::new(());
+fn file_operation() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    match FILE_OPERATION.try_lock() {
+        Ok(g) => Ok(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err("已有文件操作进行中，请稍后重试".into()),
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HideProgress<'a> {
+    job_id: &'a str,
+    file_index: usize,
+    file_count: usize,
+    file_name: &'a str,
+    bytes_done: u64,
+    bytes_total: u64,
+    phase: &'static str,
+}
+
 #[tauri::command]
 async fn hide_videos(
     app: AppHandle,
     paths: Vec<String>,
     category: String,
+    job_id: String,
 ) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        hide_videos_blocking(state, paths, category, volume_roots(&app))
+        hide_videos_blocking(&state, paths, category, volume_roots(&app), &job_id, |p| {
+            // A closed window or missing listener must not interrupt a file transfer.
+            let _ = app.emit("hide-progress", p);
+        })
     })
     .await
     .map_err(|e| format!("隐藏任务失败: {e}"))?
 }
 
 fn hide_videos_blocking(
-    state: State<'_, AppState>,
+    state: &AppState,
     paths: Vec<String>,
     category: String,
     roots: Vec<PathBuf>,
+    job_id: &str,
+    mut emit: impl FnMut(HideProgress<'_>),
 ) -> Result<usize, String> {
-    let mut data = take(&state);
-    let use_aes = data.settings.mode == "aes";
-    let vault_dir = data.settings.vault_dir.clone();
-    let master = *take_key(&state);
-
+    let _operation = file_operation()?;
+    let (use_aes, vault_dir, master) = {
+        let data = take(state);
+        (data.settings.mode == "aes", data.settings.vault_dir.clone(), *take_key(state))
+    };
     if use_aes && master.is_none() {
         return Err("请先解锁私密库".into());
     }
-
-    let mut ok = 0usize;
     let mut last_error = String::from("请选择具体的视频文件");
-    let mut created_dirs: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    let mut bytes_total = 0u64;
     for raw in paths {
         let src = match video_browser::source(Path::new(&raw), &roots) {
             Ok(src) => src,
             Err(e) => { last_error = e; continue; }
         };
-        let name = match src.file_name() {
-            Some(n) => n.to_string_lossy().to_string(),
-            None => continue,
-        };
-        if !src.is_file() || is_vault_name(&name) {
-            continue;
+        if !seen.insert(src.clone()) { continue; }
+        match src.metadata() {
+            Ok(m) => {
+                bytes_total = bytes_total.checked_add(m.len()).ok_or("文件总大小溢出")?;
+                files.push((src, m.len()));
+            }
+            Err(e) => last_error = format!("无法读取原文件信息: {e}"),
         }
-        let origin_dir = src
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let out_dir = if vault_dir.is_empty() {
-            PathBuf::from(&origin_dir)
-        } else {
-            if !created_dirs.contains(&vault_dir) {
-                let _ = fs::create_dir_all(&vault_dir);
-                created_dirs.push(vault_dir.clone());
+    }
+    let file_count = files.len();
+    let mut bytes_done = 0;
+    let mut ok = 0;
+    for (i, (src, len)) in files.into_iter().enumerate() {
+        let name = src.file_name().unwrap_or_default().to_string_lossy();
+        let origin = src.parent().unwrap_or(Path::new("."));
+        let out = if vault_dir.is_empty() { origin } else { Path::new(&vault_dir) };
+        let dst = out.join(format!("{name}.{VAULT_EXT}"));
+        let mut last_phase = "";
+        let mut last_emit = std::time::Instant::now();
+        let mut progress = |phase: &'static str, delta: u64| {
+            bytes_done += delta;
+            if phase != last_phase || last_emit.elapsed() >= std::time::Duration::from_millis(100) {
+                emit(HideProgress { job_id, file_index: i + 1, file_count, file_name: &name, bytes_done, bytes_total, phase });
+                last_phase = phase;
+                last_emit = std::time::Instant::now();
             }
-            PathBuf::from(&vault_dir)
         };
-        let dst = out_dir.join(format!("{}.{}", name, VAULT_EXT));
-
         let result = if use_aes {
-            match encrypt_file(&src, &dst, master.as_ref().unwrap()) {
-                Ok(target) => finish_transfer(&src, target),
-                Err(e) => Err(e),
-            }
+            encrypt_move(&src, &dst, master.as_ref().unwrap(), len, &mut progress)
         } else {
-            move_file(&src, &dst)
+            file_transfer::move_with_progress(&src, &dst, len, &mut progress)
         };
-
         match result {
             Ok(target) => {
-                data.items.insert(
-                    target.to_string_lossy().to_string(),
-                    ItemMeta {
-                        category: if category.is_empty() {
-                            "default".into()
-                        } else {
-                            category.clone()
-                        },
-                        added_at: now_secs(),
-                        origin_dir,
-                        original_name: name,
-                        encrypted: use_aes,
-                    },
-                );
+                {
+                    let mut data = take(state);
+                    let category = if data.categories.iter().any(|c| c.id == category) { category.clone() } else { "default".into() };
+                    data.items.insert(target.to_string_lossy().into_owned(), ItemMeta {
+                        category, added_at: now_secs(), origin_dir: origin.to_string_lossy().into_owned(),
+                        original_name: name.to_string(), encrypted: use_aes,
+                    });
+                }
                 ok += 1;
+                progress("fileDone", 0);
             }
-            Err(e) => last_error = e,
+            Err(e) => { last_error = e; progress("error", 0); }
         }
     }
     if ok == 0 { return Err(last_error); }
-    save_data(&state.dir, &data)?;
+    save_data(&state.dir, &take(state))?;
     Ok(ok)
 }
 
 #[tauri::command]
 fn unhide_items(state: State<'_, AppState>, paths: Vec<String>) -> Result<usize, String> {
+    let _operation = file_operation()?;
     let mut data = take(&state);
     let master = *take_key(&state);
     let mut ok = 0usize;
@@ -956,6 +820,7 @@ fn unhide_items(state: State<'_, AppState>, paths: Vec<String>) -> Result<usize,
 
 #[tauri::command]
 fn delete_items(state: State<'_, AppState>, paths: Vec<String>) -> Result<usize, String> {
+    let _operation = file_operation()?;
     let mut data = take(&state);
     let mut ok = 0usize;
     for raw in paths {
@@ -1060,7 +925,7 @@ fn dir_size(dir: &Path) -> u64 {
 
 #[tauri::command]
 fn storage_info(state: State<'_, AppState>) -> StorageInfo {
-    let data = take(&state);
+    let data = take(&state).clone();
     let entries = scan_vault(&data);
     StorageInfo {
         vault_bytes: entries.iter().map(|e| e.size).sum(),
@@ -1088,6 +953,7 @@ fn clear_cache(state: State<'_, AppState>) -> Result<u64, String> {
 
 #[tauri::command]
 fn prepare_play(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let _operation = file_operation()?;
     let src = PathBuf::from(&path);
     if !src.is_file() {
         return Err("文件不存在".into());
@@ -1106,8 +972,7 @@ fn prepare_play(state: State<'_, AppState>, path: String) -> Result<String, Stri
     }
 
     if is_vault_name(&name) {
-        let target = free_path(&src.with_file_name(shown));
-        fs::rename(&src, &target).map_err(|e| format!("无法临时还原: {}", e))?;
+        let target = move_file(&src, &src.with_file_name(shown))?;
         return Ok(target.to_string_lossy().to_string());
     }
     Ok(path)
@@ -1115,7 +980,14 @@ fn prepare_play(state: State<'_, AppState>, path: String) -> Result<String, Stri
 
 /// 播放结束：重新加密或改名回私密后缀
 #[tauri::command]
-fn finish_play(state: State<'_, AppState>, path: String) -> Result<String, String> {
+async fn finish_play(app: AppHandle, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        finish_play_blocking(&state, path)
+    }).await.map_err(|e| format!("重新隐藏任务失败: {e}"))?
+}
+
+fn finish_play_blocking(state: &AppState, path: String) -> Result<String, String> {
     let p = PathBuf::from(&path);
     if !p.is_file() {
         return Ok(path);
@@ -1134,19 +1006,46 @@ fn finish_play(state: State<'_, AppState>, path: String) -> Result<String, Strin
         return Ok(path);
     }
 
-    let master = *take_key(&state);
-    let data = take(&state);
-    let use_aes = data.settings.mode == "aes" && master.is_some();
+    // This cleanup must not fail merely because a hide/export is in progress.
+    let _operation = FILE_OPERATION.lock().unwrap_or_else(|e| e.into_inner());
+    let master = *take_key(state);
+    let use_aes = take(state).settings.mode == "aes" && master.is_some();
     if use_aes {
         let dst = p.with_file_name(format!("{}.{}", name, VAULT_EXT));
         let k = master.unwrap();
-        let target = encrypt_file(&p, &dst, &k)?;
-        let _ = fs::remove_file(&p);
+        let len = fs::metadata(&p).map_err(|e| format!("读取属性失败: {e}"))?.len();
+        let target = encrypt_move(&p, &dst, &k, len, &mut |_, _| {})?;
         return Ok(target.to_string_lossy().to_string());
     }
-    let target = free_path(&p.with_file_name(format!("{}.{}", name, VAULT_EXT)));
-    fs::rename(&p, &target).map_err(|e| format!("重新隐藏失败: {}", e))?;
+    let target = move_file(&p, &p.with_file_name(format!("{}.{}", name, VAULT_EXT)))?;
     Ok(target.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod hide_tests {
+    use super::*;
+
+    #[test]
+    fn batch_progress_is_aggregate_and_does_not_hold_index_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.mp4"), b"abc").unwrap();
+        fs::write(root.join("b.mp4"), b"defgh").unwrap();
+        fs::write(root.join("c.mp4"), b"").unwrap();
+        let state = AppState { dir: root.into(), cache: root.into(), covers: thumbnail::Covers::new(root.join("covers")),
+            data: Mutex::new(Data::default()), key: Mutex::new(None) };
+        let files = ["a.mp4", "b.mp4", "c.mp4", "a.mp4", "missing.mp4"].map(|s| root.join(s).to_str().unwrap().to_string()).to_vec();
+        let mut done = Vec::new();
+        let count = hide_videos_blocking(&state, files, String::new(), vec![root.into()], "job", |p| {
+            assert!(state.data.try_lock().is_ok());
+            let json = serde_json::to_value(&p).unwrap();
+            assert_eq!((json["jobId"].as_str(), json["bytesTotal"].as_u64(), json["fileCount"].as_u64()), (Some("job"), Some(8), Some(3)));
+            if p.phase == "fileDone" { done.push((p.file_index, p.file_name.to_owned(), p.bytes_done)); }
+        }).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(done, [(1,"a.mp4".into(),3),(2,"b.mp4".into(),8),(3,"c.mp4".into(),8)]);
+        assert_eq!(load_data(root).items.len(), 3);
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1219,6 +1118,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             list_volumes,
+            scan_command::scan_vault_files,
             browse_videos,
             check_access,
             setup_password,

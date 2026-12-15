@@ -1,4 +1,5 @@
-import { For, Show, createSignal, onMount } from "solid-js";
+import { For, Show, createSignal, createEffect, onCleanup, onMount } from "solid-js";
+import type { ScanProgress } from "./lib/progress";
 import {
   api,
   errText,
@@ -81,6 +82,10 @@ export function SettingsPage(props: {
   snap: Snapshot;
   say: (m: string) => void;
   onChanged: () => void;
+  onScan: () => void;
+  scanning: boolean;
+  scanMessage: string;
+  scanProgress?: ScanProgress;
 }) {
   const [pwdOpen, setPwdOpen] = createSignal(false);
   const [pwd, setPwd] = createSignal("");
@@ -102,10 +107,15 @@ export function SettingsPage(props: {
       .listPlayers()
       .then(setPlayers)
       .catch(() => setPlayers([]));
-    void api
-      .storageInfo()
-      .then(setStorage)
-      .catch(() => setStorage(null));
+  });
+
+  createEffect(() => {
+    // Scan refresh replaces the library snapshot. Refresh its storage figures too.
+    void props.snap;
+    let current = true;
+    onCleanup(() => { current = false; });
+    void api.storageInfo().then(s => { if (current) setStorage(s); })
+      .catch(() => { if (current) setStorage(null); });
   });
 
   async function run(fn: () => Promise<unknown>, ok: string) {
@@ -223,6 +233,24 @@ export function SettingsPage(props: {
             </div>
           </div>
         </Show>
+      </Group>
+
+      <Group label="找回私密文件">
+        <section class="px-5 py-4">
+          <button type="button" disabled={props.scanning} onClick={props.onScan}
+            class="rounded-full border border-white/20 px-4 py-2 text-[13px] text-white/85 disabled:opacity-50">
+            {props.scanning ? "正在扫描…" : "扫描全部可访问存储（含 SD 卡）"}
+          </button>
+          <p class="mt-2 text-[12px] leading-relaxed text-white/50">将手动改为 .vhush 后缀的文件重新加入私密库，不移动文件。没有原始记录时，无法确定原文件名、后缀或目录。</p>
+          <Show when={props.snap.platform === "browser"}><p class="mt-1 text-[12px] text-white/50">浏览器演示仅扫描示例文件，不读取设备存储。</p></Show>
+          <div role="status" class="mt-1 text-[13px] text-white/75">
+            <Show when={props.scanning} fallback={props.scanMessage}>
+              <Show when={props.scanProgress} fallback="正在查找可访问的存储卷…">{p =>
+                `已开始扫描 ${p().volumes} 个存储卷 · 检查 ${p().files} 个文件 · 发现 ${p().found} 个候选文件`
+              }</Show>
+            </Show>
+          </div>
+        </section>
       </Group>
 
       <Group label="播放">

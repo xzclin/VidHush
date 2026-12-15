@@ -1,5 +1,6 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { demoThumbBytes } from "./thumbs";
+import { nativeJob, type HideProgress, type ScanProgress, type ScanResult } from "./progress";
 
 export type Category = { id: string; name: string };
 export type Entry = {
@@ -148,6 +149,11 @@ const demo = {
     modified: Math.floor(Date.now() / 1000) - v.day * 86400 - i,
     hidden: false,
   })) as VideoFile[],
+  // Unindexed files in the browser fixture, not files from the user's device.
+  unindexed: [
+    { path: "/storage/emulated/0/Download/示例录像.mp4.vhush", size: 2_852_733 },
+    { path: "/storage/1A2B-3C4D/DCIM/示例片段.mov.vhush", size: 4_368_435 },
+  ],
   mode: "aes" as "rename" | "aes",
   player: "builtin" as "builtin" | "system",
   vaultDir: "/storage/emulated/0/VidHush",
@@ -268,28 +274,47 @@ export const api = {
       ...demo.videos.map(({ path, name, size }) => ({ path, name, size, isDir: false })),
     ].filter(item => item.path.slice(0, item.path.lastIndexOf("/")) === path);
   },
-  hide: async (paths: string[], category: string): Promise<number> => {
-    if (!inTauri) {
-      demo.entries = [
-        ...demo.videos
-          .filter((v) => paths.includes(v.path))
-          .map((v) => ({
-            path: `${v.path}.vhush`,
-            name: v.name,
-            ext: v.ext,
-            size: v.size,
-            modified: v.modified,
-            category,
-            addedAt: Math.floor(Date.now() / 1000),
-            encrypted: demo.mode === "aes",
-            originDir: v.path.slice(0, v.path.lastIndexOf("/")),
-          })),
-        ...demo.entries,
-      ];
-      demo.videos = demo.videos.filter((v) => !paths.includes(v.path));
-      return paths.length;
+  hide: async (paths: string[], category: string, jobId: string, receive: (p: HideProgress) => void, signal: AbortSignal): Promise<number> => {
+    if (inTauri) return nativeJob("hide-progress", jobId, receive, signal,
+      () => invoke<number>("hide_videos", { paths, category, jobId }));
+    let count = 0;
+    for (const [i, path] of paths.entries()) {
+      const v = demo.videos.find(v => v.path === path);
+      if (!v) continue;
+      if (!signal.aborted) receive({ jobId, fileIndex: i + 1, fileCount: paths.length,
+        fileName: v.name, bytesDone: 0, bytesTotal: v.size, phase: "demo" });
+      await wait(300);
+      demo.entries = [{ path: `${path}.vhush`, name: v.name, ext: v.ext, size: v.size,
+        modified: v.modified, category, addedAt: Math.floor(Date.now() / 1000),
+        encrypted: demo.mode === "aes", originDir: path.slice(0, path.lastIndexOf("/")),
+      }, ...demo.entries];
+      demo.videos = demo.videos.filter(item => item !== v);
+      count++;
     }
-    return invoke<number>("hide_videos", { paths, category });
+    return count;
+  },
+  scanVaultFiles: async (jobId: string, receive: (p: ScanProgress) => void, signal: AbortSignal): Promise<ScanResult> => {
+    if (inTauri) return nativeJob("vault-scan-progress", jobId, receive, signal,
+      () => invoke<ScanResult>("scan_vault_files", { jobId }));
+    let files = 0, found = 0, existing = 0, added = 0, volumes = 0;
+    const indexed = demo.entries.map(e => e.path);
+    for (const volume of ["/storage/emulated/0/", "/storage/1A2B-3C4D/"]) {
+      volumes++;
+      const known = indexed.filter(p => p.startsWith(volume)).length;
+      existing += known; found += known;
+      files += known + demo.videos.filter(v => v.path.startsWith(volume)).length;
+      for (const f of demo.unindexed.filter(f => f.path.startsWith(volume))) {
+        const name = f.path.slice(f.path.lastIndexOf("/") + 1, -".vhush".length);
+        demo.entries = [{ path: f.path, size: f.size, name, ext: name.split(".").pop() ?? "",
+          addedAt: Math.floor(Date.now() / 1000), modified: 0, originDir: "", category: "default", encrypted: false,
+        }, ...demo.entries];
+        files++; found++; added++;
+      }
+      if (!signal.aborted) receive({ jobId, files, found, volumes });
+      await wait(220);
+    }
+    demo.unindexed = [];
+    return { added, existing, skipped: 0, volumes, errors: 0 };
   },
   unhide: async (paths: string[]): Promise<number> => {
     if (!inTauri) {

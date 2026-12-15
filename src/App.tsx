@@ -7,6 +7,7 @@ import {
   type Entry,
   type Snapshot,
 } from "./lib/api";
+import { newJobId, type ScanProgress } from "./lib/progress";
 import { fallbackGradient, loadCover } from "./lib/thumbs";
 import {
   IconChevron,
@@ -48,6 +49,26 @@ export default function App() {
   const [view, setView] = createSignal<View>(
     (localStorage.getItem("vh-view") as View) || "list",
   );
+
+  // Keep the scan owned by the app so leaving/reopening Settings cannot start a second scan.
+  const [scanning, setScanning] = createSignal(false);
+  const [scanMessage, setScanMessage] = createSignal("");
+  const [scanProgress, setScanProgress] = createSignal<ScanProgress>();
+  const lifetime = new AbortController();
+  onCleanup(() => lifetime.abort());
+
+  async function scanVault() {
+    if (scanning()) return;
+    setScanning(true); setScanProgress(undefined); setScanMessage("");
+    try {
+      const r = await api.scanVaultFiles(newJobId(), p => setScanProgress(p), lifetime.signal);
+      setScanMessage(`已读取 ${r.volumes} 个存储卷：新加入 ${r.added} 个，已在库 ${r.existing} 个，跳过 ${r.skipped} 个。` +
+        (r.errors ? `有 ${r.errors} 处无法访问或读取，扫描可能不完整。` : ""));
+      await refresh();
+    } catch (e) {
+      setScanMessage(`扫描失败：${errText(e)}`);
+    } finally { setScanning(false); }
+  }
 
   let toastTimer: number | undefined;
   const say = (m: string) => {
@@ -309,6 +330,8 @@ export default function App() {
                 snap={snap() as Snapshot}
                 say={say}
                 onChanged={() => void refresh()}
+                onScan={() => void scanVault()} scanning={scanning()}
+                scanMessage={scanMessage()} scanProgress={scanProgress()}
               />
             </main>
           </Show>
@@ -328,7 +351,7 @@ export default function App() {
                   <SheetItem
                     icon={<IconUnlock size={17} />}
                     label="解除私密"
-                    hint="回到原目录、恢复原后缀"
+                    hint="按可用的文件名与目录信息导出"
                     onClick={() => void unhide(e())}
                   />
                   <div class="mt-1 border-t border-white/[0.06] pt-1">

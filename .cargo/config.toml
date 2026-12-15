@@ -1,0 +1,4 @@
+# RustCrypto 0.8 AES and 0.6 POLYVAL retain their soft fallbacks. Let their
+# arm64 backends probe AES/PMULL support at runtime (no global +aes requirement).
+[target.aarch64-linux-android]
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
