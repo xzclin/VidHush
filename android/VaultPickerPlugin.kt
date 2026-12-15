@@ -5,13 +5,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import androidx.core.content.FileProvider
 import java.io.File
-import android.graphics.Bitmap
-import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
-import android.util.Base64
 import androidx.activity.result.ActivityResult
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
@@ -20,7 +18,6 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
-import java.io.ByteArrayOutputStream
 
 /**
  * 调起系统自带的文件/媒体选择器挑视频，返回真实路径 + 缩略图。
@@ -78,7 +75,9 @@ class VaultPickerPlugin(private val activity: Activity) : Plugin(activity) {
         obj.put("name", displayName(uri) ?: "未知视频")
         obj.put("size", size(uri))
         obj.put("path", resolvePath(uri) ?: "")
-        obj.put("thumb", thumbnail(uri) ?: "")
+        // Do not decode frames here: the picker callback runs on the Android UI
+        // thread, so previews are generated lazily after the vault entry exists.
+        obj.put("thumb", "")
         arr.put(obj)
       }
       ret.put("items", arr)
@@ -186,30 +185,60 @@ class VaultPickerPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
-  /** 把 content:// 换成真实文件路径，取不到就返回 null（比如网盘里的文件） */
+  /** 把 content:// 换成真实文件路径；支持内部存储、SD 卡和 MediaStore。 */
   private fun resolvePath(uri: Uri): String? {
     try {
       if (uri.scheme == "file") return uri.path
-      var mediaId: String? = null
       if (DocumentsContract.isDocumentUri(activity, uri)) {
+        val authority = uri.authority ?: return null
         val docId = DocumentsContract.getDocumentId(uri)
-        mediaId = docId.substringAfter(':', docId)
-      } else if (uri.scheme == "content" && uri.authority == MediaStore.AUTHORITY) {
-        mediaId = uri.lastPathSegment
-      }
-      if (mediaId == null) return null
-      val cursor = activity.contentResolver.query(
-        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-        arrayOf(MediaStore.Video.Media.DATA),
-        MediaStore.Video.Media._ID + "=?",
-        arrayOf(mediaId),
-        null,
-      )
-      cursor?.use { c ->
-        if (c.moveToFirst()) {
-          val idx = c.getColumnIndex(MediaStore.Video.Media.DATA)
-          if (idx >= 0) return c.getString(idx)
+        when (authority) {
+          "com.android.externalstorage.documents" -> {
+            return resolveExternalStorage(docId)
+          }
+          "com.android.providers.media.documents" -> {
+            val parts = docId.split(':', limit = 2)
+            val type = parts.getOrNull(0)
+            val idPart = parts.getOrNull(1) ?: return null
+            val volume = if (idPart.contains('/')) idPart.substringBefore('/') else "external"
+            val id = idPart.substringAfterLast('/')
+            val collection = when (type) {
+              "video" -> MediaStore.Video.Media.getContentUri(volume)
+              "audio" -> MediaStore.Audio.Media.getContentUri(volume)
+              "image" -> MediaStore.Images.Media.getContentUri(volume)
+              else -> return null
+            }
+            val column = when (type) {
+              "video" -> MediaStore.Video.Media.DATA
+              "audio" -> MediaStore.Audio.Media.DATA
+              else -> MediaStore.Images.Media.DATA
+            }
+            return queryPath(collection, column, "_id=?", arrayOf(id))
+          }
+          "com.android.providers.downloads.documents" -> {
+            if (docId.startsWith("raw:")) {
+              val raw = docId.removePrefix("raw:")
+              if (raw.startsWith("/")) return raw
+            }
+            val id = docId.substringAfterLast(':')
+            if (id.isNotEmpty()) {
+              return queryPath(
+                MediaStore.Files.getContentUri("external"),
+                MediaStore.Files.FileColumns.DATA,
+                "_id=?",
+                arrayOf(id),
+              )
+            }
+          }
         }
+      } else if (uri.scheme == "content" && uri.authority == MediaStore.AUTHORITY) {
+        val id = uri.lastPathSegment ?: return null
+        return queryPath(
+          MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+          MediaStore.Video.Media.DATA,
+          "_id=?",
+          arrayOf(id),
+        )
       }
     } catch (e: Exception) {
       return null
@@ -217,28 +246,37 @@ class VaultPickerPlugin(private val activity: Activity) : Plugin(activity) {
     return null
   }
 
-  private fun thumbnail(uri: Uri): String? {
-    var retriever: MediaMetadataRetriever? = null
+  /** ExternalStorageProvider 的 docId 形如 primary:Movies/a.mp4 或 1234-ABCD:DCIM/b.mp4。 */
+  private fun resolveExternalStorage(docId: String): String? {
+    val parts = docId.split(':', limit = 2)
+    if (parts.size != 2) return null
+    val volume = parts[0]
+    val relative = parts[1].trimStart('/')
+    val base = if (volume.equals("primary", ignoreCase = true)) {
+      Environment.getExternalStorageDirectory().absolutePath
+    } else {
+      "/storage/$volume"
+    }
+    val root = File(base)
+    val target = if (relative.isEmpty()) root else File(root, relative)
     return try {
-      retriever = MediaMetadataRetriever()
-      retriever.setDataSource(activity, uri)
-      val frame: Bitmap = retriever.getFrameAtTime(800_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-        ?: return null
-      val w = if (frame.width > 360) 360 else frame.width
-      val ratio = w.toFloat() / frame.width.toFloat()
-      val h = (frame.height * ratio).toInt().coerceAtLeast(1)
-      val scaled = Bitmap.createScaledBitmap(frame, w, h, true)
-      val out = ByteArrayOutputStream()
-      scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
-      "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+      val rootCanonical = root.canonicalFile
+      val targetCanonical = target.canonicalFile
+      val inside = targetCanonical.path == rootCanonical.path ||
+        targetCanonical.path.startsWith(rootCanonical.path + File.separator)
+      if (inside) target.absolutePath else null
     } catch (e: Exception) {
       null
-    } finally {
-      try {
-        retriever?.release()
-      } catch (e: Exception) {
-        // ignore
+    }
+  }
+
+  private fun queryPath(collection: Uri, column: String, selection: String, args: Array<String>): String? {
+    activity.contentResolver.query(collection, arrayOf(column), selection, args, null)?.use { c ->
+      if (c.moveToFirst()) {
+        val idx = c.getColumnIndex(column)
+        if (idx >= 0) return c.getString(idx)
       }
     }
+    return null
   }
 }

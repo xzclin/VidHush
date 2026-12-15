@@ -12,7 +12,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 /// 私密后缀：`movie.mp4` -> `movie.mp4.vhush`
 pub const VAULT_EXT: &str = "vhush";
@@ -812,7 +812,20 @@ fn update_settings(
 }
 
 #[tauri::command]
-fn hide_videos(
+async fn hide_videos(
+    app: AppHandle,
+    paths: Vec<String>,
+    category: String,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        hide_videos_blocking(state, paths, category)
+    })
+    .await
+    .map_err(|e| format!("隐藏任务失败: {e}"))?
+}
+
+fn hide_videos_blocking(
     state: State<'_, AppState>,
     paths: Vec<String>,
     category: String,

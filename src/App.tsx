@@ -46,6 +46,7 @@ export default function App() {
   const [playing, setPlaying] = createSignal<{ entry: Entry; path: string } | null>(null);
   const [toast, setToast] = createSignal("");
   const [loading, setLoading] = createSignal(true);
+  const [hiding, setHiding] = createSignal(false);
   const [unlocked, setUnlocked] = createSignal(false);
   const [dismissed, setDismissed] = createSignal(false);
   const [noAccess, setNoAccess] = createSignal(false);
@@ -108,8 +109,8 @@ export default function App() {
       const usable = items.filter((i) => i.path);
       setPickedVideos(usable);
       setPicked(new Set(usable.map((i) => i.path)));
-      if (items.length && !usable.length) {
-        say("这些视频在云端，取不到本地路径");
+      if (items.length && usable.length < items.length) {
+        say(`${items.length - usable.length} 个视频无法读取本地文件，已跳过`);
       }
     } catch (e) {
       say(errText(e));
@@ -188,7 +189,8 @@ export default function App() {
   }
 
   async function doHide() {
-    if (!picked().size) return;
+    if (!picked().size || hiding()) return;
+    setHiding(true);
     try {
       const n = await api.hide(Array.from(picked()), targetCat());
       setPicked(new Set<string>());
@@ -198,6 +200,8 @@ export default function App() {
       say(`已隐藏 ${n} 个`);
     } catch (err) {
       say(errText(err));
+    } finally {
+      setHiding(false);
     }
   }
 
@@ -346,10 +350,10 @@ export default function App() {
               action={
                 <button
                   class="rounded-full bg-white px-4 py-1.5 text-[13px] font-semibold text-black disabled:opacity-25"
-                  disabled={!picked().size}
+                  disabled={!picked().size || hiding()}
                   onClick={() => void doHide()}
                 >
-                  隐藏{picked().size ? ` ${picked().size}` : ""}
+                  {hiding() ? "正在隐藏…" : `隐藏${picked().size ? ` ${picked().size}` : ""}`}
                 </button>
               }
             />
@@ -394,7 +398,15 @@ export default function App() {
                       onClick={() => togglePick(v.path)}
                     >
                       <div class="relative h-12 w-[68px] shrink-0 overflow-hidden rounded-[10px] border border-white/[0.07] bg-white/[0.04]">
-                        <Show when={v.thumb}>
+                        <Show
+                          when={v.thumb}
+                          fallback={
+                            <div
+                              class="h-full w-full"
+                              style={{ background: fallbackGradient(v.name) }}
+                            />
+                          }
+                        >
                           <img src={v.thumb} class="h-full w-full object-cover" alt="" />
                         </Show>
                       </div>
