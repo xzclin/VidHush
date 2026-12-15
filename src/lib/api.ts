@@ -1,6 +1,6 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
-import { demoThumbBytes } from "./thumbs";
-import { nativeJob, type HideProgress, type ScanProgress, type ScanResult } from "./progress";
+import { demoThumbBytes, dropCoverSession } from "./thumbs";
+import { nativeJob, type HideProgress, type PlayProgress, type ScanProgress, type ScanResult } from "./progress";
 
 export type Category = { id: string; name: string };
 export type Entry = {
@@ -380,9 +380,22 @@ export const api = {
     }
     return invoke<RootInfo[]>("check_access");
   },
-  preparePlay: async (path: string): Promise<string> => {
-    if (!inTauri) return path;
-    return invoke<string>("prepare_play", { path });
+  preparePlay: async (
+    path: string, jobId: string, receive: (p: PlayProgress) => void, signal: AbortSignal,
+  ): Promise<string> => {
+    if (!inTauri) {
+      if (signal.aborted) throw new Error("操作未开始");
+      // Browser preview has no decryption to report. Emit lifecycle phases with
+      // zero bytes so the UI shows an indeterminate preparation, never a fake percentage.
+      const name = path.slice(path.lastIndexOf("/") + 1).replace(/\.vhush$/, "");
+      receive({ jobId, fileName: name, bytesDone: 0, bytesTotal: 0, phase: "preparing" });
+      if (!signal.aborted) {
+        receive({ jobId, fileName: name, bytesDone: 0, bytesTotal: 0, phase: "ready" });
+      }
+      return path;
+    }
+    return nativeJob("play-progress", jobId, receive, signal,
+      () => invoke<string>("prepare_play", { path, jobId }));
   },
   finishPlay: async (path: string): Promise<string> => {
     if (!inTauri) return path;
@@ -391,13 +404,21 @@ export const api = {
   setupPassword: async (password: string): Promise<void> => {
     if (!inTauri) {
       demo.hasPassword = true;
+      dropCoverSession();
       return;
     }
-    return invoke<void>("setup_password", { password });
+    await invoke<void>("setup_password", { password });
+    dropCoverSession();
   },
   unlock: async (password: string): Promise<boolean> => {
-    if (!inTauri) return password.length >= 4;
-    return invoke<boolean>("unlock", { password });
+    if (!inTauri) {
+      if (password.length < 4) return false;
+      dropCoverSession();
+      return true;
+    }
+    const ok = await invoke<boolean>("unlock", { password });
+    if (ok) dropCoverSession();
+    return ok;
   },
   storageInfo: async (): Promise<StorageInfo> => {
     if (!inTauri) {
@@ -432,9 +453,13 @@ export const api = {
     return invokePlugin<void>("biometric", "disable");
   },
   exportKey: async (): Promise<string> => invoke<string>("export_key"),
-  unlockWithKey: async (keyHex: string): Promise<boolean> =>
-    invoke<boolean>("unlock_with_key", { keyHex }),
+  unlockWithKey: async (keyHex: string): Promise<boolean> => {
+    const ok = await invoke<boolean>("unlock_with_key", { keyHex });
+    if (ok) dropCoverSession();
+    return ok;
+  },
   lock: async (): Promise<void> => {
+    dropCoverSession();
     if (!inTauri) return;
     return invoke<void>("lock");
   },

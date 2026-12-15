@@ -1,7 +1,7 @@
 use crate::file_transfer::{self, free_path};
 use aes_gcm::{
-    Aes256Gcm, Nonce,
     aead::{AeadInPlace, KeyInit},
+    Aes256Gcm, Nonce,
 };
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 pub(crate) const MAGIC: &[u8; 8] = b"VHUSH1\x00\x00";
-const HEADER_LEN: usize = 32; // magic 8 + salt 16 + nonce_prefix 4 + chunk 4
+pub(crate) const HEADER_LEN: usize = 32; // magic 8 + salt 16 + nonce_prefix 4 + chunk 4
 pub(crate) const CHUNK: usize = 4 * 1024 * 1024;
 fn file_key(master: &[u8; 32], salt: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -91,14 +91,36 @@ pub(crate) fn encrypt_move(
 }
 
 pub(crate) fn decrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, String> {
+    decrypt_file_with_progress(src, dst, master, |_, _| {})
+}
+
+/// Decrypt a VHUSH1 file while reporting authenticated ciphertext bytes written as plaintext.
+pub(crate) fn decrypt_file_with_progress(
+    src: &Path,
+    dst: &Path,
+    master: &[u8; 32],
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
     let input = File::open(src).map_err(|e| format!("打开失败: {}", e))?;
+    let total = input
+        .metadata()
+        .map(|m| m.len().saturating_sub(HEADER_LEN as u64))
+        .unwrap_or(0);
     let target = free_path(dst);
     if let Some(parent) = target.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let output = File::create_new(&target).map_err(|e| format!("创建失败: {}", e))?;
+    on_progress(0, total);
     // Do not retain a partial plaintext output on authentication or I/O failure.
-    if let Err(e) = decrypt_into(input, output, master, 64 * 1024 * 1024, || true) {
+    if let Err(e) = decrypt_into_with_progress(
+        input,
+        output,
+        master,
+        64 * 1024 * 1024,
+        || true,
+        &mut on_progress,
+    ) {
         let _ = fs::remove_file(&target);
         return Err(e);
     }
@@ -113,6 +135,23 @@ pub(crate) fn decrypt_into(
     max_chunk: usize,
     active: impl Fn() -> bool,
 ) -> Result<(), String> {
+    decrypt_into_with_progress(input, output, master, max_chunk, active, |_, _| {})
+}
+
+/// Like [`decrypt_into`], calling `on_progress` after each authenticated record is written.
+/// `bytes_done` counts ciphertext plus tag bytes accepted in that record, not plaintext bytes.
+pub(crate) fn decrypt_into_with_progress(
+    input: File,
+    output: File,
+    master: &[u8; 32],
+    max_chunk: usize,
+    active: impl Fn() -> bool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(), String> {
+    let total = input
+        .metadata()
+        .map(|m| m.len().saturating_sub(HEADER_LEN as u64))
+        .unwrap_or(0);
     let mut reader = BufReader::new(input);
     let mut header = [0u8; HEADER_LEN];
     reader
@@ -141,6 +180,7 @@ pub(crate) fn decrypt_into(
     let mut writer = BufWriter::new(output);
     let mut buf = vec![0u8; chunk + 16];
     let mut index: u64 = 0;
+    let mut bytes_done: u64 = 0;
     loop {
         if !active() {
             return Err("解锁状态已变化".into());
@@ -172,6 +212,8 @@ pub(crate) fn decrypt_into(
             )
             .map_err(|_| "解密失败：密码不对或文件被改过".to_string())?;
         writer.write_all(ct).map_err(|e| format!("写入失败: {e}"))?;
+        bytes_done += filled as u64;
+        on_progress(bytes_done, total);
         index += 1;
         if filled < want {
             break;
@@ -242,5 +284,60 @@ mod tests {
         let failed = dir.path().join("failed.mp4");
         assert!(decrypt_file(&target, &failed, &key).is_err());
         assert!(!failed.exists());
+    }
+
+    #[test]
+    fn decrypt_progress_tracks_ciphertext_records_and_cleans_up_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mp4");
+        let dst = dir.path().join("clip.mp4.vhush");
+        let key = [0x5a; 32];
+        let plain = vec![0x2d; CHUNK * 2 + 123];
+        fs::write(&src, &plain).unwrap();
+        let encrypted = encrypt_move(&src, &dst, &key, plain.len() as u64, &mut |_, _| {}).unwrap();
+        let total = fs::metadata(&encrypted).unwrap().len() - HEADER_LEN as u64;
+        assert_eq!(total, plain.len() as u64 + 3 * 16);
+
+        let mut events = Vec::new();
+        let restored = dir.path().join("restored.mp4");
+        let output =
+            decrypt_file_with_progress(&encrypted, &restored, &key, |done, bytes_total| {
+                events.push((done, bytes_total));
+            })
+            .unwrap();
+        assert_eq!(output, restored);
+        assert_eq!(fs::read(&output).unwrap(), plain);
+        assert_eq!(events.first(), Some(&(0, total)));
+        assert_eq!(events.last(), Some(&(total, total)));
+        assert!(events.iter().all(|&(_, bytes_total)| bytes_total == total));
+
+        let mut expected = vec![0];
+        let mut remaining = total;
+        while remaining > 0 {
+            let record = remaining.min(CHUNK as u64 + 16);
+            let next = expected.last().copied().unwrap() + record;
+            expected.push(next);
+            remaining -= record;
+        }
+        assert_eq!(
+            events.iter().map(|&(done, _)| done).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(events.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+
+        // A tampered final tag must not report the total or leave plaintext behind.
+        let mut encoded = fs::read(&encrypted).unwrap();
+        *encoded.last_mut().unwrap() ^= 1;
+        fs::write(&encrypted, encoded).unwrap();
+        let failed = dir.path().join("failed.mp4");
+        let mut failed_events = Vec::new();
+        assert!(
+            decrypt_file_with_progress(&encrypted, &failed, &key, |done, bytes_total| {
+                failed_events.push((done, bytes_total));
+            })
+            .is_err()
+        );
+        assert!(!failed.exists());
+        assert!(failed_events.iter().all(|&(done, _)| done < total));
     }
 }

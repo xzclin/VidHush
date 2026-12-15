@@ -6,41 +6,117 @@ const native = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 export const [thumbError, setThumbError] = createSignal("");
 const frames = new Map<string, string>(); // Browser demo assets only; never vault data.
 export const demoThumbBytes = () => [...frames.values()].reduce((n, url) => n + atob(url.split(",")[1]).length, 0);
-let generation = 0;
+const MAX_SESSION_COVERS = 32;
+const session = new Map<string, string>(); // Recently shown/read covers; bounded and purged on privacy boundaries.
+const [sessionEpoch, setSessionEpoch] = createSignal(0);
+/** Bumped whenever decrypted covers in JS must be discarded. */
+export const coverEpoch = sessionEpoch;
 let tail: Promise<unknown> = Promise.resolve();
+let clearBarrier: Promise<void> = Promise.resolve();
+
 function enqueue<T>(work: () => Promise<T>) {
   const task = tail.then(work);
   tail = task.catch(() => {});
   return task;
 }
 
-// Only visible cards keep a decrypted JPEG in JS. Native disk cache handles all reuse.
-export function loadCover(entry: Entry, wanted: () => boolean) {
-  const version = generation;
-  return enqueue(async () => {
-    if (!wanted() || version !== generation) return;
+function remember(entry: Entry, image: string) {
+  session.delete(entry.path);
+  session.set(entry.path, image);
+  while (session.size > MAX_SESSION_COVERS) {
+    const oldest = session.keys().next();
+    if (oldest.done) break;
+    session.delete(oldest.value);
+  }
+}
+
+/** Synchronous lookup for an instant repaint while scrolling; disk is never touched. */
+export function peekCover(entry: Entry): string | undefined {
+  const image = session.get(entry.path) ?? (entry.demoUrl ? frames.get(entry.demoUrl) : undefined);
+  if (image !== undefined) remember(entry, image);
+  return image;
+}
+
+/** Discard all decrypted covers in JS and reject stale queued/late results. */
+export function dropCoverSession() {
+  session.clear();
+  frames.clear();
+  setThumbError("");
+  setSessionEpoch(version => version + 1);
+}
+
+export function loadCover(entry: Entry, wanted: () => boolean, onMiss?: () => void): Promise<string | undefined> {
+  const version = coverEpoch();
+  return (async () => {
+    if (!wanted() || version !== coverEpoch()) return;
+    const hot = peekCover(entry);
+    if (hot) return hot;
+    // A cache-clear request owns the disk until it finishes. Loading during a
+    // normal session does not wait behind the frame-extraction queue.
+    await clearBarrier;
+    if (!wanted() || version !== coverEpoch()) return;
+    const ready = peekCover(entry);
+    if (ready) return ready;
     try {
-      const image = native ? await invoke<string>("get_thumbnail", { path: entry.path })
-        : entry.demoUrl ? await captureFrame(entry.demoUrl) : undefined;
+      if (native) {
+        const cached = await invoke<string | null>("read_cached_thumbnail", { path: entry.path });
+        if (version !== coverEpoch()) return;
+        // Keep a completed read for a quick return, but never publish it to a
+        // card that has already left the viewport or changed session.
+        if (cached) {
+          remember(entry, cached);
+          return wanted() ? cached : undefined;
+        }
+        if (!wanted()) return;
+        onMiss?.(); // Confirmed disk miss; only now show a loading state.
+        if (!wanted() || version !== coverEpoch()) return;
+        const image = await enqueue(async () => {
+          if (!wanted() || version !== coverEpoch()) return;
+          return invoke<string>("get_thumbnail", { path: entry.path });
+        });
+        if (version !== coverEpoch()) return;
+        if (!image) throw new Error("无法读取视频画面");
+        remember(entry, image);
+        if (wanted()) {
+          setThumbError("");
+          return image;
+        }
+        return;
+      }
+      if (!entry.demoUrl) throw new Error("无法读取视频画面");
+      onMiss?.();
+      if (!wanted() || version !== coverEpoch()) return;
+      const image = await captureFrame(entry.demoUrl, () => version === coverEpoch());
+      if (version !== coverEpoch()) return;
       if (!image) throw new Error("无法读取视频画面");
-      if (wanted() && version === generation) return image;
+      remember(entry, image);
+      if (wanted()) {
+        setThumbError("");
+        return image;
+      }
     } catch (e) {
-      if (wanted() && version === generation) setThumbError(errText(e));
+      if (wanted() && version === coverEpoch()) setThumbError(errText(e));
     }
-  });
+  })();
 }
 
 export function clearCoverCache() {
-  ++generation; // Skip queued, now stale requests, and finish any active write before clearing.
-  return enqueue(async () => {
+  dropCoverSession();
+  const work = enqueue(async () => {
     if (native) await invoke<number>("clear_thumbnail_cache");
     frames.clear();
     setThumbError("");
   });
+  const barrier = work.then(() => {}, () => {});
+  clearBarrier = barrier;
+  void barrier.then(() => {
+    if (clearBarrier === barrier) clearBarrier = Promise.resolve();
+  });
+  return work;
 }
 
 /** 浏览器演示模式：用 <video> + canvas 现抽一帧当封面 */
-function captureFrame(url: string): Promise<string | undefined> {
+function captureFrame(url: string, keep: () => boolean = () => true): Promise<string | undefined> {
   const hit = frames.get(url);
   if (hit) return Promise.resolve(hit);
   return new Promise((resolve) => {
@@ -53,7 +129,7 @@ function captureFrame(url: string): Promise<string | undefined> {
       video.onloadeddata = video.onseeked = video.onerror = null;
       video.removeAttribute("src");
       video.load();
-      if (data) frames.set(url, data);
+      if (data && keep()) frames.set(url, data);
       resolve(data);
     };
     video.crossOrigin = "anonymous";

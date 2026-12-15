@@ -15,7 +15,7 @@ async function load({ native = true, listen, invoke } = {}) {
     for (const [k,v] of Object.entries(exports)) this.setExport(k,v);
   }, { context });
   const api = source('./api.ts'), progress = source('./progress.ts');
-  const modules = { './progress': progress, './thumbs': mock({ demoThumbBytes: () => 0 }),
+  const modules = { './progress': progress, './thumbs': mock({ demoThumbBytes: () => 0, dropCoverSession: () => {} }),
     '@tauri-apps/api/event': mock({ listen }), '@tauri-apps/api/core': mock({ invoke, convertFileSrc: p => p }) };
   await api.link(name => modules[name]);
   await api.evaluate();

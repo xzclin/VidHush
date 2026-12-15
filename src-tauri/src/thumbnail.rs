@@ -1,30 +1,61 @@
-use super::{AppState, CHUNK, MAGIC, decrypt_into, is_vault_name, take, take_key};
+use super::{decrypt_into, is_vault_name, take, take_key, AppState, CHUNK, MAGIC};
 #[path = "thumbnail_cache.rs"]
 mod cache;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use cache::{Cache, fingerprint, io_err};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use cache::{fingerprint, io_err, Cache};
 use std::fs::{self, File};
 use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
-    Arc,
     atomic::{AtomicU64, Ordering},
+    Arc,
 };
 use tauri::{AppHandle, Manager};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const CACHE_READERS: u32 = 4;
 
 pub(crate) struct Covers {
     cache: Cache,
-    gate: Arc<Semaphore>,
+    generation: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
     epoch: AtomicU64,
 }
 impl Covers {
     pub(super) fn new(root: PathBuf) -> Self {
         Self {
             cache: Cache::new(root),
-            gate: Arc::new(Semaphore::new(1)),
+            generation: Arc::new(Semaphore::new(1)),
+            reads: Arc::new(Semaphore::new(CACHE_READERS as usize)),
             epoch: AtomicU64::new(0),
         }
+    }
+    async fn read_permit(&self) -> Result<OwnedSemaphorePermit, String> {
+        self.reads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "封面服务已关闭".into())
+    }
+    async fn generation_permit(&self) -> Result<OwnedSemaphorePermit, String> {
+        self.generation
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "封面服务已关闭".into())
+    }
+    async fn clear_permits(&self) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), String> {
+        // Cancel pre-clear work (including commands still waiting for a permit).
+        // Wait for open readers and the writer before touching any entries.
+        self.invalidate();
+        let writer = self.generation_permit().await?;
+        let readers = self
+            .reads
+            .clone()
+            .acquire_many_owned(CACHE_READERS)
+            .await
+            .map_err(|_| "封面服务已关闭")?;
+        Ok((writer, readers))
     }
     pub(super) fn invalidate(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
@@ -124,63 +155,100 @@ fn unlocked(state: &AppState, raw: &str, epoch: u64) -> Result<Option<[u8; 32]>,
     Ok(key)
 }
 
-fn get(app: &AppHandle, raw: &str, epoch: u64) -> Result<String, String> {
-    let state = app.state::<AppState>();
-    let master = unlocked(&state, raw, epoch)?;
+enum Lookup<'a> {
+    CachedOnly,
+    GenerateIfMissing(&'a dyn Fn(&File) -> Result<Vec<u8>, String>),
+}
+
+fn load(
+    state: &AppState,
+    raw: &str,
+    epoch: u64,
+    lookup: Lookup<'_>,
+) -> Result<Option<String>, String> {
+    let master = unlocked(state, raw, epoch)?;
     let path = Path::new(raw);
     let mut source = File::open(path).map_err(io_err)?;
     let id = fingerprint(path, &source.metadata().map_err(io_err)?);
     let mut magic = [0; 8];
-    let encrypted = source.read_exact(&mut magic).is_ok() && &magic == MAGIC;
+    let encrypted = match source.read_exact(&mut magic) {
+        Ok(()) => &magic == MAGIC,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+        Err(e) => return Err(io_err(e)),
+    };
     if encrypted && master.is_none() {
         return Err("该视频需要先解锁".into());
     }
-    let key = state.covers.cache.key(master.as_ref())?;
+    let cache = &state.covers.cache;
     let check = || -> Result<(), String> {
-        if unlocked(&state, raw, epoch)? != master
+        if unlocked(state, raw, epoch)? != master
             || id != fingerprint(path, &fs::metadata(path).map_err(io_err)?)
         {
             return Err("私密条目或解锁状态已变化".into());
         }
         Ok(())
     };
-    let jpeg = state.covers.cache.get_or_generate(&id, &key, || {
-        source.rewind().map_err(io_err)?;
-        let frame = if let Some(k) = master.as_ref().filter(|_| encrypted) {
-            // On Android/Linux tempfile_in creates an anonymous (or already
-            // unlinked) 0600 file. Errors, cancellation and process death all
-            // release the last FD; there is never a named plaintext video.
-            let mut tmp = tempfile::tempfile_in(&state.covers.cache.root).map_err(io_err)?;
-            decrypt_into(source, tmp.try_clone().map_err(io_err)?, k, CHUNK, || {
-                state.covers.epoch.load(Ordering::SeqCst) == epoch
-            })?;
-            check()?;
-            tmp.rewind().map_err(io_err)?;
-            extract(app, &tmp)?
-        } else {
-            extract(app, &source)?
-        };
-        check()?;
-        Ok(frame)
-    })?;
+    let jpeg = match lookup {
+        Lookup::CachedOnly => match cache.existing_key(master.as_ref())? {
+            Some(key) => cache.lookup(&id, &key)?,
+            None => None,
+        },
+        Lookup::GenerateIfMissing(frame_from_fd) => {
+            let key = cache.key(master.as_ref())?;
+            Some(cache.get_or_generate(&id, &key, || {
+                source.rewind().map_err(io_err)?;
+                let frame = if let Some(k) = master.as_ref().filter(|_| encrypted) {
+                    // Anonymous/unlinked on Android: no named plaintext video, even on cancellation.
+                    let mut tmp = tempfile::tempfile_in(&cache.root).map_err(io_err)?;
+                    decrypt_into(source, tmp.try_clone().map_err(io_err)?, k, CHUNK, || {
+                        state.covers.epoch.load(Ordering::SeqCst) == epoch
+                    })?;
+                    check()?;
+                    tmp.rewind().map_err(io_err)?;
+                    frame_from_fd(&tmp)?
+                } else {
+                    frame_from_fd(&source)?
+                };
+                check()?;
+                Ok(frame)
+            })?)
+        }
+    };
+    let url = jpeg.map(|jpeg| format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)));
     check()?;
-    Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)))
+    Ok(url)
+}
+
+#[tauri::command]
+pub(crate) async fn read_cached_thumbnail(
+    app: AppHandle,
+    path: String,
+) -> Result<Option<String>, String> {
+    let state = app.state::<AppState>();
+    let epoch = state.covers.epoch.load(Ordering::SeqCst);
+    let permit = state.covers.read_permit().await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        load(&app.state::<AppState>(), &path, epoch, Lookup::CachedOnly)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub(crate) async fn get_thumbnail(app: AppHandle, path: String) -> Result<String, String> {
     let state = app.state::<AppState>();
     let epoch = state.covers.epoch.load(Ordering::SeqCst);
-    let permit = state
-        .covers
-        .gate
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| "封面服务已关闭")?;
+    let permit = state.covers.generation_permit().await?;
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
-        get(&app, &path, epoch)
+        load(
+            &app.state::<AppState>(),
+            &path,
+            epoch,
+            Lookup::GenerateIfMissing(&|fd| extract(&app, fd)),
+        )?
+        .ok_or_else(|| "无法生成封面".to_owned())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -188,16 +256,10 @@ pub(crate) async fn get_thumbnail(app: AppHandle, path: String) -> Result<String
 
 #[tauri::command]
 pub(crate) async fn clear_thumbnail_cache(app: AppHandle) -> Result<u64, String> {
-    let permit = app
-        .state::<AppState>()
-        .covers
-        .gate
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| "封面服务已关闭")?;
+    let state = app.state::<AppState>();
+    let permits = state.covers.clear_permits().await?;
     tauri::async_runtime::spawn_blocking(move || {
-        let _permit = permit;
+        let _permits = permits;
         app.state::<AppState>().covers.cache.clear()
     })
     .await
@@ -235,13 +297,113 @@ mod tests {
     }
 
     #[test]
+    fn cache_only_reads_disk_without_generating_and_rechecks_authorization() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("movie.mp4.vhush");
+        fs::write(&path, b"renamed").unwrap();
+        let raw = path.to_str().unwrap();
+        let state = AppState {
+            dir: d.path().into(),
+            cache: d.path().join("play"),
+            covers: Covers::new(d.path().join("covers")),
+            data: Mutex::new(crate::Data::default()),
+            key: Mutex::new(None),
+        };
+        let read = |epoch| load(&state, raw, epoch, Lookup::CachedOnly);
+        assert!(read(0).is_err()); // A nonmember is not a cache miss.
+        take(&state).settings.vault_dir = d.path().to_str().unwrap().into();
+        assert_eq!(read(0).unwrap(), None);
+        assert!(!state.covers.cache.root.exists()); // No seed, entries or video temp on miss.
+        let jpeg = vec![255, 216, 7, 255, 217];
+        let expected = load(
+            &state,
+            raw,
+            0,
+            Lookup::GenerateIfMissing(&|_| Ok(jpeg.clone())),
+        )
+        .unwrap();
+        assert_eq!(
+            expected,
+            Some(format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)))
+        );
+        assert_eq!(read(0).unwrap(), expected);
+        assert_eq!(
+            load(
+                &state,
+                raw,
+                0,
+                Lookup::GenerateIfMissing(&|_| panic!("decoded hit"))
+            )
+            .unwrap(),
+            expected
+        );
+        take(&state).settings.vault_dir.clear();
+        assert!(read(0).is_err()); // The same disk hit is no longer an authorized item.
+        take(&state).settings.vault_dir = d.path().to_str().unwrap().into();
+        take(&state).settings.key_hash = "protected".into();
+        assert!(read(0).is_err());
+        *take_key(&state) = Some([42; 32]);
+        assert_eq!(read(0).unwrap(), None); // Wrong master cannot authenticate the old hit.
+        state.covers.invalidate();
+        assert!(read(0).is_err()); // Even a no-hit response checks the captured epoch.
+        take(&state).settings.key_hash.clear();
+        *take_key(&state) = None;
+        assert_eq!(read(1).unwrap(), expected);
+        fs::write(&path, b"different file contents").unwrap();
+        assert_eq!(read(1).unwrap(), None); // Changed fingerprint.
+        fs::write(&path, MAGIC).unwrap();
+        assert!(read(1).is_err()); // Encrypted media requires a master even in rename mode.
+    }
+
+    #[test]
+    fn read_lane_is_bounded_and_clear_drains_both_lanes() {
+        use std::pin::pin;
+        use std::task::{Context, Waker};
+        let d = tempfile::tempdir().unwrap();
+        let covers = Covers::new(d.path().into());
+        let cx = &mut Context::from_waker(Waker::noop());
+        fn ready<T>(result: std::task::Poll<Result<T, String>>) -> T {
+            match result {
+                std::task::Poll::Ready(Ok(value)) => value,
+                _ => panic!("expected a granted permit"),
+            }
+        }
+        let writer = ready(pin!(covers.generation_permit()).as_mut().poll(cx));
+        let readers: Vec<_> = (0..CACHE_READERS)
+            .map(|_| ready(pin!(covers.read_permit()).as_mut().poll(cx)))
+            .collect();
+        assert!(pin!(covers.read_permit()).as_mut().poll(cx).is_pending());
+        let mut clear = pin!(covers.clear_permits());
+        assert!(clear.as_mut().poll(cx).is_pending());
+        assert_eq!(covers.epoch.load(Ordering::SeqCst), 1);
+        drop(writer);
+        assert!(clear.as_mut().poll(cx).is_pending());
+        drop(readers);
+        let exclusive = ready(clear.as_mut().poll(cx));
+        assert!(pin!(covers.read_permit()).as_mut().poll(cx).is_pending());
+        assert!(pin!(covers.generation_permit())
+            .as_mut()
+            .poll(cx)
+            .is_pending());
+        drop(exclusive);
+        assert!(pin!(covers.read_permit()).as_mut().poll(cx).is_ready());
+    }
+
+    #[test]
     fn existing_vhush_decrypts_into_anonymous_fd() {
         let d = tempfile::tempdir().unwrap();
         let plain = d.path().join("movie.mp4");
         let bytes = vec![53; CHUNK + 99];
         fs::write(&plain, &bytes).unwrap();
         let key = [6; 32];
-        let path = crate::encrypt_move(&plain, &d.path().join("movie.mp4.vhush"), &key, bytes.len() as u64, &mut |_, _| {}).unwrap();
+        let path = crate::encrypt_move(
+            &plain,
+            &d.path().join("movie.mp4.vhush"),
+            &key,
+            bytes.len() as u64,
+            &mut |_, _| {},
+        )
+        .unwrap();
         let mut anonymous = tempfile::tempfile_in(d.path()).unwrap();
         decrypt_into(
             File::open(&path).unwrap(),
@@ -255,16 +417,14 @@ mod tests {
         let mut roundtrip = Vec::new();
         anonymous.read_to_end(&mut roundtrip).unwrap();
         assert_eq!(roundtrip, bytes);
-        assert!(
-            decrypt_into(
-                File::open(&path).unwrap(),
-                anonymous.try_clone().unwrap(),
-                &[0; 32],
-                CHUNK,
-                || true
-            )
-            .is_err()
-        );
+        assert!(decrypt_into(
+            File::open(&path).unwrap(),
+            anonymous.try_clone().unwrap(),
+            &[0; 32],
+            CHUNK,
+            || true
+        )
+        .is_err());
         assert!(
             decrypt_into(File::open(&path).unwrap(), anonymous, &key, CHUNK, || false).is_err()
         );

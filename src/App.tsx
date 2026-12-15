@@ -1,4 +1,4 @@
-import { For, Show, createMemo, onCleanup, createSignal, onMount } from "solid-js";
+import { For, Show, batch, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
 import {
   api,
   formatSize,
@@ -7,8 +7,8 @@ import {
   type Entry,
   type Snapshot,
 } from "./lib/api";
-import { newJobId, type ScanProgress } from "./lib/progress";
-import { fallbackGradient, loadCover } from "./lib/thumbs";
+import { createPlayPrepare, newJobId, playPrepView, type PlayPrep, type ScanProgress } from "./lib/progress";
+import { coverEpoch, dropCoverSession, fallbackGradient, loadCover, peekCover } from "./lib/thumbs";
 import {
   IconChevron,
   IconGrid,
@@ -42,8 +42,21 @@ export default function App() {
   const [sheet, setSheet] = createSignal<Entry | null>(null);
   const [playing, setPlaying] = createSignal<{ entry: Entry; path: string } | null>(null);
   const [toast, setToast] = createSignal("");
+  const [prepState, setPrepState] = createSignal<PlayPrep | null>(null);
+  const prepView = createMemo(() => playPrepView(prepState()));
+  // Preparation owns the blocking modal from the first tap until the player is handed off.
+  const playPrepare = createPlayPrepare({
+    prepare: (path, jobId, receive, signal) => api.preparePlay(path, jobId, receive, signal),
+    onChange: setPrepState,
+    discard: path => { void api.finishPlay(path).catch(() => {}); },
+  });
   const [loading, setLoading] = createSignal(true);
-  const [unlocked, setUnlocked] = createSignal(false);
+  // A privacy boundary disarms mounted cards until a fresh snapshot confirms access.
+  const [authorizedEpoch, setAuthorizedEpoch] = createSignal<number>();
+  const activeCoverEpoch = createMemo(() => {
+    const epoch = coverEpoch();
+    return authorizedEpoch() === epoch ? epoch : undefined;
+  });
   const [dismissed, setDismissed] = createSignal(false);
   const [noAccess, setNoAccess] = createSignal(false);
   const [view, setView] = createSignal<View>(
@@ -55,7 +68,11 @@ export default function App() {
   const [scanMessage, setScanMessage] = createSignal("");
   const [scanProgress, setScanProgress] = createSignal<ScanProgress>();
   const lifetime = new AbortController();
-  onCleanup(() => lifetime.abort());
+  onCleanup(() => {
+    playPrepare.cancel();
+    lifetime.abort();
+    dropCoverSession();
+  });
 
   async function scanVault() {
     if (scanning()) return;
@@ -83,30 +100,56 @@ export default function App() {
     localStorage.setItem("vh-view", next);
   }
 
+  let refreshId = 0;
   async function refresh() {
-    try {
-      const s = await api.bootstrap();
-      setSnap(s);
-      if (!s.categories.some((c) => c.id === targetCat())) {
-        setTargetCat(s.categories[0]?.id ?? "default");
+    if (lifetime.signal.aborted) return;
+    const id = ++refreshId;
+    const epoch = coverEpoch();
+    const [snapshot, access] = await Promise.allSettled([api.bootstrap(), api.checkAccess()]);
+    if (id !== refreshId || lifetime.signal.aborted || epoch !== coverEpoch()) return;
+    batch(() => {
+      const readable = access.status === "fulfilled" && access.value.some(r => r.readable);
+      setNoAccess(!readable);
+      if (snapshot.status === "fulfilled") {
+        const s = snapshot.value;
+        // Preserve row identity on unchanged refreshes. Removed/replaced files
+        // (including ones at the same path) must not leave reusable plaintext.
+        const previous = new Map(snap()?.entries.map(e => [e.path, e]));
+        const entries = s.entries.map(e => {
+          const old = previous.get(e.path);
+          if (old && (Object.keys(e) as (keyof Entry)[]).every(k => old[k] === e[k]) && old.demoUrl === e.demoUrl) {
+            previous.delete(e.path);
+            return old;
+          }
+          return e;
+        });
+        if (s.settings.locked || !readable || previous.size) dropCoverSession();
+        setSnap({ ...s, entries });
+        if (!s.categories.some(c => c.id === targetCat())) {
+          setTargetCat(s.categories[0]?.id ?? "default");
+        }
+        if (!s.settings.locked && readable && !document.hidden) setAuthorizedEpoch(coverEpoch());
+      } else {
+        dropCoverSession();
+        say(errText(snapshot.reason));
       }
-    } catch (e) {
-      say(errText(e));
-    }
-    try {
-      const a = await api.checkAccess();
-      setNoAccess(a.length > 0 && a.every((r) => !r.readable));
-    } catch {
-      setNoAccess(false);
-    }
-    setLoading(false);
+      setLoading(false);
+    });
   }
 
-  onMount(() => void refresh());
+  onMount(() => {
+    const onVisibilityChange = () => {
+      if (document.hidden) dropCoverSession();
+      else void refresh(); // Permissions or the vault key may have changed outside this WebView.
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    onCleanup(() => document.removeEventListener("visibilitychange", onVisibilityChange));
+    void refresh();
+  });
 
   const entries = () => snap()?.entries ?? [];
   const categories = () => snap()?.categories ?? [];
-  const locked = () => !!snap()?.settings.locked && !unlocked();
+  const locked = () => !!snap()?.settings.locked;
 
   const visible = createMemo(() => {
     const f = filter();
@@ -116,27 +159,44 @@ export default function App() {
   const openPicker = () => setScreen("picker");
 
   async function play(e: Entry) {
+    if (playPrepare.busy) return;
     setSheet(null);
     try {
-      const temp = await api.preparePlay(e.path);
+      const temp = await playPrepare.start(e.name, e.path);
+      if (temp === undefined) return;
+      if (lifetime.signal.aborted) {
+        playPrepare.close();
+        void api.finishPlay(temp).catch(() => {});
+        return;
+      }
       const st = snap()?.settings;
       if (st?.player === "system") {
         try {
           await api.openWithPlayer(temp, st.playerPkg || "");
+          // The returned path must still be re-hidden even if this component
+          // unmounted while the system player was being launched.
           const onVisible = () => {
             if (document.visibilityState !== "visible") return;
             document.removeEventListener("visibilitychange", onVisible);
             void api.finishPlay(temp).then(refresh).catch(() => {});
           };
           document.addEventListener("visibilitychange", onVisible);
+          playPrepare.close();
           return;
         } catch {
           say("系统播放器打不开，改用内置播放");
         }
       }
+      if (lifetime.signal.aborted) {
+        playPrepare.close();
+        void api.finishPlay(temp).catch(() => {});
+        return;
+      }
       setPlaying({ entry: e, path: temp });
+      playPrepare.close();
     } catch (err) {
-      say(errText(err));
+      playPrepare.close();
+      if (!lifetime.signal.aborted) say(errText(err));
     }
   }
 
@@ -152,26 +212,21 @@ export default function App() {
     await refresh();
   }
 
-  async function unhide(e: Entry) {
+  async function removeOrUnhide(e: Entry, remove: boolean) {
     setSheet(null);
+    if (remove && !window.confirm(`永久删除「${e.name}」？`)) return;
     try {
-      await api.unhide([e.path]);
-      await refresh();
-      say("已解除私密");
+      if (remove) await api.remove([e.path]);
+      else await api.unhide([e.path]);
+      say(remove ? "已删除" : "已解除私密");
     } catch (err) {
       say(errText(err));
-    }
-  }
-
-  async function remove(e: Entry) {
-    setSheet(null);
-    if (!window.confirm(`永久删除「${e.name}」？`)) return;
-    try {
-      await api.remove([e.path]);
-      await refresh();
-      say("已删除");
-    } catch (err) {
-      say(errText(err));
+    } finally {
+      // Even a partially failed filesystem operation may have changed this path.
+      if (!lifetime.signal.aborted) {
+        dropCoverSession();
+        await refresh();
+      }
     }
   }
 
@@ -194,10 +249,7 @@ export default function App() {
           fallback={
             <LockScreen
               say={say}
-              onUnlock={() => {
-                setUnlocked(true);
-                void refresh();
-              }}
+              onUnlock={() => void refresh()}
             />
           }
         >
@@ -291,7 +343,7 @@ export default function App() {
                       <For each={visible()}>
                         {(e) => (
                           <ListRow
-                            entry={e}
+                            entry={e} coverSession={activeCoverEpoch()}
                             onPlay={() => void play(e)}
                             onMore={() => setSheet(e)}
                           />
@@ -304,7 +356,7 @@ export default function App() {
                     <For each={visible()}>
                       {(e) => (
                         <GridCard
-                          entry={e}
+                          entry={e} coverSession={activeCoverEpoch()}
                           onPlay={() => void play(e)}
                           onMore={() => setSheet(e)}
                         />
@@ -352,7 +404,7 @@ export default function App() {
                     icon={<IconUnlock size={17} />}
                     label="解除私密"
                     hint="按可用的文件名与目录信息导出"
-                    onClick={() => void unhide(e())}
+                    onClick={() => void removeOrUnhide(e(), false)}
                   />
                   <div class="mt-1 border-t border-white/[0.06] pt-1">
                     <div class="px-2 pb-1 pt-1 text-[11px] tracking-widest text-white/25">
@@ -376,7 +428,7 @@ export default function App() {
                     icon={<IconTrash size={17} />}
                     label="删除"
                     danger
-                    onClick={() => void remove(e())}
+                    onClick={() => void removeOrUnhide(e(), true)}
                   />
                   <button
                     class="mt-2 w-full rounded-2xl bg-white/[0.06] py-3 text-[14px] text-white/60"
@@ -407,39 +459,115 @@ export default function App() {
           </Show>
         </Show>
       </Show>
+
+      <Show when={prepView()}>
+        {(p) => (
+          <div
+            class="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 px-6 pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)]"
+            role="dialog"
+            aria-modal="true"
+            aria-label="准备播放"
+            aria-busy={p().indeterminate}
+            aria-live="polite"
+          >
+            <div class="w-full max-w-[320px] rounded-2xl border border-white/10 bg-[#111214] p-5 text-center shadow-2xl">
+              <div class="truncate text-[13px] text-white/50">{p().fileName}</div>
+              <div class="mt-4 flex justify-center">
+                <span
+                  class="h-6 w-6 animate-spin rounded-full border-2 border-white/15 border-t-white/80"
+                  aria-hidden="true"
+                />
+              </div>
+              <div class="mt-3 text-[14px] font-medium text-white/85">{p().label}</div>
+              <Show
+                when={!p().indeterminate}
+                fallback={
+                  <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-white/10">
+                    <div class="h-full w-1/3 animate-pulse rounded-full bg-white/45" />
+                  </div>
+                }
+              >
+                <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-white/10">
+                  <div
+                    class="h-full rounded-full bg-white/70 transition-[width] duration-200"
+                    style={{ width: `${p().percent ?? 0}%` }}
+                  />
+                </div>
+                <div class="mt-2 text-[11.5px] text-white/35">
+                  {p().percent ?? 0}%{p().rate ? ` · ${formatSize(p().rate ?? 0)}/s` : ""}
+                </div>
+              </Show>
+            </div>
+          </div>
+        )}
+      </Show>
     </div>
   );
 }
 
-// The same viewport-aware loader is used by list rows and album tiles. Leaving
-// the viewport releases the data URL and invalidates any queued/late result.
-function useCover(entry: Entry) {
+// Row and tile share one viewport controller. Solid signals ignore duplicate
+// notifications, so an already displayed image is never reset on a repeated entry.
+function useCover(entry: Entry, session: () => number | undefined) {
   let element!: HTMLElement;
-  let ticket = 0;
+  const [nearby, setNearby] = createSignal(false);
   const [thumb, setThumb] = createSignal<string>();
   const [status, setStatus] = createSignal("");
-  onMount(() => {
-    const request = (visible: boolean) => {
-      const id = ++ticket;
+  onCleanup(() => { setThumb(undefined); setStatus(""); });
+  createEffect(on(() => nearby() ? session() : undefined, epoch => {
+    if (epoch === undefined) {
       setThumb(undefined);
-      setStatus(visible ? "正在读取封面" : "");
-      if (visible) void loadCover(entry, () => ticket === id).then(image => {
-        if (ticket !== id) return;
-        setThumb(image);
-        setStatus(image ? "" : "暂无封面");
+      setStatus("");
+      return;
+    }
+    const hit = peekCover(entry);
+    if (hit) {
+      setStatus("");
+      setThumb(hit); // Restore synchronously, before any loading state or queued work.
+      return;
+    }
+    setThumb(undefined);
+    setStatus("");
+    let current = true;
+    onCleanup(() => { current = false; });
+    void loadCover(entry, () => current, () => {
+      if (current) setStatus("正在读取封面");
+    }).then(image => {
+      if (!current) return;
+      setThumb(image);
+      setStatus(image ? "" : "暂无封面");
+    });
+  }));
+  onMount(() => {
+    const root = element.closest("main");
+    if (typeof IntersectionObserver !== "undefined") {
+      const observer = new IntersectionObserver(items => {
+        setNearby(items[items.length - 1].isIntersecting);
+      }, { root, rootMargin: "160px 0px" });
+      observer.observe(element);
+      onCleanup(() => observer.disconnect());
+    } else {
+      // Older WebViews: do not bind decrypted images to the entire library.
+      const scroller = root ?? window;
+      const check = () => {
+        const box = element.getBoundingClientRect(), bounds = root?.getBoundingClientRect();
+        setNearby(box.bottom >= (bounds?.top ?? 0) - 160 && box.top <= (bounds?.bottom ?? window.innerHeight) + 160);
+      };
+      scroller.addEventListener("scroll", check, { passive: true });
+      window.addEventListener("resize", check);
+      check();
+      onCleanup(() => {
+        scroller.removeEventListener("scroll", check);
+        window.removeEventListener("resize", check);
       });
-    };
-    const observer = typeof IntersectionObserver !== "undefined" ? new IntersectionObserver(
-      ([item]) => request(item.isIntersecting), { rootMargin: "160px" },
-    ) : null;
-    if (observer) observer.observe(element); else request(true);
-    onCleanup(() => { ++ticket; observer?.disconnect(); });
+    }
   });
   return { thumb, status, ref: (node: HTMLElement) => { element = node; } };
 }
 
-function ListRow(props: { entry: Entry; onPlay: () => void; onMore: () => void }) {
-  const { thumb, status, ref } = useCover(props.entry);
+type CardProps = { entry: Entry; coverSession?: number; onPlay: () => void; onMore: () => void };
+
+function ListRow(props: CardProps) {
+  const { thumb, status, ref } = useCover(props.entry, () => props.coverSession);
 
   return (
     <div class="flex items-center gap-3.5 px-5 py-2.5">
@@ -479,8 +607,8 @@ function ListRow(props: { entry: Entry; onPlay: () => void; onMore: () => void }
   );
 }
 
-function GridCard(props: { entry: Entry; onPlay: () => void; onMore: () => void }) {
-  const { thumb, status, ref } = useCover(props.entry);
+function GridCard(props: CardProps) {
+  const { thumb, status, ref } = useCover(props.entry, () => props.coverSession);
 
   return (
     <div>

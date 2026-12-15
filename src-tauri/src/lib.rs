@@ -6,7 +6,9 @@ mod file_transfer;
 use file_transfer::{free_path, move_file};
 
 mod crypto;
-use crypto::{MAGIC, CHUNK, encrypt_move, decrypt_file, decrypt_into};
+use crypto::{
+    CHUNK, HEADER_LEN, MAGIC, decrypt_file, decrypt_file_with_progress, decrypt_into, encrypt_move,
+};
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -951,8 +953,35 @@ fn clear_cache(state: State<'_, AppState>) -> Result<u64, String> {
     Ok(before)
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayProgress<'a> {
+    job_id: &'a str,
+    file_name: &'a str,
+    bytes_done: u64,
+    bytes_total: u64,
+    phase: &'static str,
+}
+
 #[tauri::command]
-fn prepare_play(state: State<'_, AppState>, path: String) -> Result<String, String> {
+async fn prepare_play(app: AppHandle, path: String, job_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let emitter = app.clone();
+        let state = app.state::<AppState>();
+        prepare_play_blocking(&state, path, &job_id, |progress| {
+            let _ = emitter.emit("play-progress", progress);
+        })
+    })
+    .await
+    .map_err(|e| format!("播放准备任务失败: {e}"))?
+}
+
+fn prepare_play_blocking(
+    state: &AppState,
+    path: String,
+    job_id: &str,
+    mut emit: impl FnMut(PlayProgress<'_>),
+) -> Result<String, String> {
     let _operation = file_operation()?;
     let src = PathBuf::from(&path);
     if !src.is_file() {
@@ -964,17 +993,63 @@ fn prepare_play(state: State<'_, AppState>, path: String) -> Result<String, Stri
         .ok_or_else(|| "路径无效".to_string())?;
     let shown = strip_vault(&name).unwrap_or(&name).to_string();
 
-    if is_encrypted_file(&src) {
-        let master = *take_key(&state);
-        let key = master.ok_or_else(|| "请先解锁私密库".to_string())?;
+    let encrypted = is_encrypted_file(&src);
+    let bytes_total = if encrypted {
+        fs::metadata(&src)
+            .map(|m| m.len().saturating_sub(HEADER_LEN as u64))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    emit(PlayProgress {
+        job_id,
+        file_name: &shown,
+        bytes_done: 0,
+        bytes_total,
+        phase: "preparing",
+    });
+
+    if encrypted {
+        let key = (*take_key(state)).ok_or_else(|| "请先解锁私密库".to_string())?;
         let target = state.cache.join(format!("play-{}", shown));
-        return decrypt_file(&src, &target, &key).map(|p| p.to_string_lossy().to_string());
+        let output = decrypt_file_with_progress(&src, &target, &key, |done, total| {
+            emit(PlayProgress {
+                job_id,
+                file_name: &shown,
+                bytes_done: done,
+                bytes_total: total,
+                phase: "decrypting",
+            });
+        })?;
+        emit(PlayProgress {
+            job_id,
+            file_name: &shown,
+            bytes_done: bytes_total,
+            bytes_total,
+            phase: "ready",
+        });
+        return Ok(output.to_string_lossy().to_string());
     }
 
     if is_vault_name(&name) {
-        let target = move_file(&src, &src.with_file_name(shown))?;
+        let target = move_file(&src, &src.with_file_name(shown.as_str()))?;
+        emit(PlayProgress {
+            job_id,
+            file_name: &shown,
+            bytes_done: 0,
+            bytes_total: 0,
+            phase: "ready",
+        });
         return Ok(target.to_string_lossy().to_string());
     }
+
+    emit(PlayProgress {
+        job_id,
+        file_name: &shown,
+        bytes_done: 0,
+        bytes_total: 0,
+        phase: "ready",
+    });
     Ok(path)
 }
 
@@ -1136,6 +1211,7 @@ pub fn run() {
             delete_category,
             storage_info,
             clear_cache,
+            thumbnail::read_cached_thumbnail,
             thumbnail::get_thumbnail,
             thumbnail::clear_thumbnail_cache,
             prepare_play,

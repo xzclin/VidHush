@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test:covers": "node --experimental-vm-modules --test scripts/test-cover-queue.mjs",
+    "test:covers": "node --experimental-vm-modules --test scripts/test-cover-queue.mjs scripts/test-cover-scroll.mjs scripts/test-play-progress.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri"

@@ -4,6 +4,95 @@ import { IconChevron, IconX } from "./icons";
 
 const RATES = [1, 1.25, 1.5, 2, 3, 0.75];
 
+export type VideoBufferingState = { visible: boolean; buffered?: number };
+
+// Observes the real <video> element so initial canplay, later stalls and load
+// failures are handled the same way regardless of Artplayer's own loading UI.
+export function observeVideoBuffering(
+  video: HTMLVideoElement,
+  emit: (state: VideoBufferingState) => void,
+  initial = true,
+): () => void {
+  let visible = initial;
+  let ready = false;
+  let failed = false;
+  let ended = false;
+  let disposed = false;
+
+  const fraction = () => {
+    try {
+      const duration = video.duration;
+      if (!Number.isFinite(duration) || duration <= 0) return undefined;
+      const ranges = video.buffered;
+      if (!ranges || ranges.length === 0) return undefined;
+      const end = ranges.end(ranges.length - 1);
+      if (!Number.isFinite(end)) return undefined;
+      return Math.min(1, Math.max(0, end / duration));
+    } catch {
+      return undefined;
+    }
+  };
+
+  const publish = () => {
+    if (disposed) return;
+    emit({ visible, buffered: visible ? fraction() : undefined });
+  };
+
+  const hide = () => {
+    if (!visible) return;
+    visible = false;
+    publish();
+  };
+
+  const onCanPlay = () => { ready = true; hide(); };
+  const onPlaying = () => { ready = true; hide(); };
+  const onWaiting = () => {
+    // A paused player is not buffering; do not cover a ready/paused frame.
+    if (failed || ended || (ready && video.paused)) return;
+    visible = true;
+    publish();
+  };
+  const onPause = () => { if (ready) hide(); };
+  const onError = () => { failed = true; hide(); };
+  const onEnded = () => { ended = true; hide(); };
+  const onProgress = () => { if (visible) publish(); };
+  const onTimeUpdate = () => { if (visible) publish(); };
+  const onDurationChange = () => { if (visible) publish(); };
+
+  video.addEventListener("canplay", onCanPlay);
+  video.addEventListener("playing", onPlaying);
+  video.addEventListener("waiting", onWaiting);
+  video.addEventListener("pause", onPause);
+  video.addEventListener("error", onError);
+  video.addEventListener("ended", onEnded);
+  video.addEventListener("progress", onProgress);
+  video.addEventListener("timeupdate", onTimeUpdate);
+  video.addEventListener("durationchange", onDurationChange);
+
+  if (video.error) {
+    failed = true;
+    visible = false;
+  } else if (video.readyState >= 3) {
+    ready = true;
+    visible = false;
+  }
+  publish();
+
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    video.removeEventListener("canplay", onCanPlay);
+    video.removeEventListener("playing", onPlaying);
+    video.removeEventListener("waiting", onWaiting);
+    video.removeEventListener("pause", onPause);
+    video.removeEventListener("error", onError);
+    video.removeEventListener("ended", onEnded);
+    video.removeEventListener("progress", onProgress);
+    video.removeEventListener("timeupdate", onTimeUpdate);
+    video.removeEventListener("durationchange", onDurationChange);
+  };
+}
+
 export default function Player(props: {
   src: string;
   title: string;
@@ -14,9 +103,12 @@ export default function Player(props: {
   let host!: HTMLDivElement;
   let art: Artplayer | undefined;
   const [failed, setFailed] = createSignal(false);
+  const [buffering, setBuffering] = createSignal(!props.demo);
+  const [buffered, setBuffered] = createSignal<number>();
   const [rate, setRate] = createSignal(1);
   const [zoom, setZoom] = createSignal(1);
   const [boost, setBoost] = createSignal(false);
+  let detachBuffering: (() => void) | undefined;
 
   // 长按加速
   let holdTimer: number | undefined;
@@ -175,8 +267,21 @@ export default function Player(props: {
         moreVideoAttr: { playsinline: true, "webkit-playsinline": true },
       } as never);
 
-      art.on("video:ended", () => props.onClose());
-      art.on("video:error", () => setFailed(true));
+      art.on("video:ended", () => {
+        setBuffering(false);
+        props.onClose();
+      });
+      art.on("video:error", () => {
+        setBuffering(false);
+        setFailed(true);
+      });
+
+      if (!props.demo) {
+        detachBuffering = observeVideoBuffering(art.video, state => {
+          setBuffering(state.visible);
+          setBuffered(state.buffered);
+        }, true);
+      }
 
       // 双指缩放 / 放大后单指拖动画面
       const el = host;
@@ -189,6 +294,7 @@ export default function Player(props: {
     }
 
     onCleanup(() => {
+      detachBuffering?.();
       try {
         art?.destroy(false);
       } catch {
@@ -214,6 +320,39 @@ export default function Player(props: {
 
       <div class="relative min-h-0 flex-1 overflow-hidden">
         <div ref={host} class="h-full w-full" />
+
+        <Show when={!props.demo && buffering() && !failed()}>
+          <div
+            class="pointer-events-none absolute inset-0 z-[15] flex items-center justify-center px-6 pb-24 pt-[calc(12px+env(safe-area-inset-top))]"
+            role="status"
+            aria-live="polite"
+          >
+            <div class="flex flex-col items-center gap-2 rounded-2xl border border-white/10 bg-black/45 px-5 py-3.5 backdrop-blur-sm">
+              <div class="flex items-center gap-2.5">
+                <span
+                  class="h-4 w-4 animate-spin rounded-full border-2 border-white/20 border-t-white/80"
+                  aria-hidden="true"
+                />
+                <span class="text-[12.5px] text-white/75">
+                  <Show
+                    when={buffered() !== undefined}
+                    fallback="正在加载视频"
+                  >
+                    正在加载视频 {Math.floor((buffered() ?? 0) * 100)}%
+                  </Show>
+                </span>
+              </div>
+              <Show when={buffered() !== undefined}>
+                <div class="h-1 w-36 overflow-hidden rounded-full bg-white/15">
+                  <div
+                    class="h-full rounded-full bg-white/70"
+                    style={{ width: `${Math.round((buffered() ?? 0) * 100)}%` }}
+                  />
+                </div>
+              </Show>
+            </div>
+          </div>
+        </Show>
 
         <Show when={boost()}>
           <div class="pointer-events-none absolute left-1/2 top-4 z-10 -translate-x-1/2 rounded-full bg-black/70 px-3 py-1.5 text-[12.5px] font-medium text-white/90">
