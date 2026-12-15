@@ -1,4 +1,7 @@
 mod thumbnail;
+mod video_browser;
+mod file_transfer;
+use file_transfer::{free_path, move_file, finish_transfer};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -20,11 +23,6 @@ const MAGIC: &[u8; 8] = b"VHUSH1\x00\x00";
 const HEADER_LEN: usize = 32; // magic 8 + salt 16 + nonce_prefix 4 + chunk 4
 const CHUNK: usize = 4 * 1024 * 1024;
 const PBKDF2_ROUNDS: u32 = 120_000;
-
-const VIDEO_EXTS: &[&str] = &[
-    "mp4", "m4v", "mkv", "avi", "mov", "wmv", "flv", "webm", "3gp", "3g2", "ts", "m2ts", "mpg",
-    "mpeg", "rmvb", "ogv", "asf",
-];
 
 const MAX_SCAN_DEPTH: usize = 4;
 const MAX_ENTRIES: usize = 4000;
@@ -143,7 +141,7 @@ pub struct RootInfo {
     pub readable: bool,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Volume {
     pub path: String,
@@ -403,38 +401,6 @@ fn scan_vault(data: &Data) -> Vec<Entry> {
     entries
 }
 
-fn free_path(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
-    }
-    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let stem = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    for i in 1..500 {
-        let candidate = parent.join(format!("{}-{}", i, stem));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    path.to_path_buf()
-}
-
-fn move_file(src: &Path, dst: &Path) -> Result<PathBuf, String> {
-    let target = free_path(dst);
-    if let Some(parent) = target.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if fs::rename(src, &target).is_ok() {
-        return Ok(target);
-    }
-    // 跨分区（比如内部存储 -> SD 卡）走复制 + 删除
-    fs::copy(src, &target).map_err(|e| format!("复制失败: {}", e))?;
-    let _ = fs::remove_file(src);
-    Ok(target)
-}
-
 fn take(state: &AppState) -> std::sync::MutexGuard<'_, Data> {
     state.data.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -489,7 +455,7 @@ fn encrypt_file(src: &Path, dst: &Path, master: &[u8; 32]) -> Result<PathBuf, St
     if let Some(parent) = target.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let output = File::create(&target).map_err(|e| format!("创建失败: {}", e))?;
+    let output = File::create_new(&target).map_err(|e| format!("创建失败: {}", e))?;
     let mut writer = BufWriter::with_capacity(CHUNK, output);
 
     let mut header = [0u8; HEADER_LEN];
@@ -667,11 +633,21 @@ fn bootstrap(state: State<'_, AppState>) -> Result<Snapshot, String> {
     })
 }
 
-#[tauri::command]
-fn list_volumes() -> Vec<Volume> {
+#[cfg(target_os = "android")]
+struct NativePicker(tauri::plugin::PluginHandle<tauri::Wry>);
+
+fn mounted_volumes(_app: &AppHandle) -> Vec<Volume> {
+    #[cfg(target_os = "android")]
+    {
+        #[derive(Deserialize)]
+        struct Volumes { items: Vec<Volume> }
+        if let Ok(Volumes { items }) = _app.state::<NativePicker>().0.run_mobile_plugin("storageVolumes", serde_json::json!({})) {
+            if !items.is_empty() { return items; }
+        }
+    }
     let mut out: Vec<Volume> = Vec::new();
     out.push(Volume {
-        path: "/storage/emulated/0".into(),
+        path: external_base(),
         label: "内部存储".into(),
         removable: false,
     });
@@ -691,7 +667,32 @@ fn list_volumes() -> Vec<Volume> {
             }
         }
     }
+    // Some OEMs allow opening /storage/UUID directly, but not enumerating /storage.
+    if let Ok(mounts) = fs::read_to_string("/proc/self/mountinfo") {
+        for path in mounts.lines().filter_map(|line| line.split_whitespace().nth(4)) {
+            let Some(name) = path.strip_prefix("/storage/") else { continue };
+            if name.is_empty() || name.contains('/') || name.starts_with('.') || matches!(name, "emulated" | "self") { continue; }
+            if Path::new(path).is_dir() && !out.iter().any(|v| v.path == path) {
+                out.push(Volume { path: path.into(), label: format!("外部存储 ({name})"), removable: true });
+            }
+        }
+    }
     out
+}
+
+#[tauri::command]
+async fn list_volumes(app: AppHandle) -> Result<Vec<Volume>, String> {
+    tauri::async_runtime::spawn_blocking(move || mounted_volumes(&app)).await.map_err(|e| format!("读取存储卷失败: {e}"))
+}
+
+fn volume_roots(app: &AppHandle) -> Vec<PathBuf> {
+    mounted_volumes(app).into_iter().map(|v| PathBuf::from(v.path)).collect()
+}
+
+#[tauri::command]
+async fn browse_videos(app: AppHandle, path: String) -> Result<Vec<video_browser::BrowserEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || video_browser::list(Path::new(&path), &volume_roots(&app)))
+        .await.map_err(|e| format!("读取目录失败: {e}"))?
 }
 
 #[tauri::command]
@@ -819,7 +820,7 @@ async fn hide_videos(
 ) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        hide_videos_blocking(state, paths, category)
+        hide_videos_blocking(state, paths, category, volume_roots(&app))
     })
     .await
     .map_err(|e| format!("隐藏任务失败: {e}"))?
@@ -829,6 +830,7 @@ fn hide_videos_blocking(
     state: State<'_, AppState>,
     paths: Vec<String>,
     category: String,
+    roots: Vec<PathBuf>,
 ) -> Result<usize, String> {
     let mut data = take(&state);
     let use_aes = data.settings.mode == "aes";
@@ -840,9 +842,13 @@ fn hide_videos_blocking(
     }
 
     let mut ok = 0usize;
+    let mut last_error = String::from("请选择具体的视频文件");
     let mut created_dirs: Vec<String> = Vec::new();
     for raw in paths {
-        let src = PathBuf::from(&raw);
+        let src = match video_browser::source(Path::new(&raw), &roots) {
+            Ok(src) => src,
+            Err(e) => { last_error = e; continue; }
+        };
         let name = match src.file_name() {
             Some(n) => n.to_string_lossy().to_string(),
             None => continue,
@@ -867,10 +873,7 @@ fn hide_videos_blocking(
 
         let result = if use_aes {
             match encrypt_file(&src, &dst, master.as_ref().unwrap()) {
-                Ok(target) => {
-                    let _ = fs::remove_file(&src);
-                    Ok(target)
-                }
+                Ok(target) => finish_transfer(&src, target),
                 Err(e) => Err(e),
             }
         } else {
@@ -895,9 +898,10 @@ fn hide_videos_blocking(
                 );
                 ok += 1;
             }
-            Err(_) => continue,
+            Err(e) => last_error = e,
         }
     }
+    if ok == 0 { return Err(last_error); }
     save_data(&state.dir, &data)?;
     Ok(ok)
 }
@@ -1171,7 +1175,7 @@ pub fn run() {
             tauri::plugin::Builder::<tauri::Wry, ()>::new("picker")
                 .setup(|_app, _api| {
                     #[cfg(target_os = "android")]
-                    _api.register_android_plugin("com.vidhush.app", "VaultPickerPlugin")?;
+                    _app.manage(NativePicker(_api.register_android_plugin("com.vidhush.app", "VaultPickerPlugin")?));
                     Ok(())
                 })
                 .build(),
@@ -1215,6 +1219,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             list_volumes,
+            browse_videos,
             check_access,
             setup_password,
             unlock,

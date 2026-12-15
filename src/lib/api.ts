@@ -39,6 +39,7 @@ export type Snapshot = {
 };
 export type RootInfo = { path: string; exists: boolean; readable: boolean };
 export type Volume = { path: string; label: string; removable: boolean };
+export type BrowseItem = { name: string; path: string; isDir: boolean; size: number };
 export type PickedVideo = {
   uri: string;
   name: string;
@@ -138,8 +139,9 @@ const demo = {
     { name: "screen-2026-11-30.mp4", ext: "mp4", size: 42_991_616, day: 1 },
     { name: "旅行片段.mov", ext: "mov", size: 1_073_741_824, day: 2 },
     { name: "playback.mkv", ext: "mkv", size: 268_435_456, day: 5 },
+    { name: "DJI_0142.MP4", ext: "mp4", size: 64_003_200, day: 4, dir: "/storage/1A2B-3C4D/DCIM" },
   ].map((v, i) => ({
-    path: `/storage/emulated/0/Download/${v.name}`,
+    path: `${v.dir ?? "/storage/emulated/0/Download"}/${v.name}`,
     name: v.name,
     ext: v.ext,
     size: v.size,
@@ -257,6 +259,15 @@ export const api = {
     }
     return invoke<Volume[]>("list_volumes");
   },
+  browseVideos: async (path: string): Promise<BrowseItem[]> => {
+    if (inTauri) return invoke<BrowseItem[]>("browse_videos", { path });
+    const dirs = ["/storage/emulated/0/Download", "/storage/emulated/0/Movies", "/storage/1A2B-3C4D/DCIM"];
+    await wait();
+    return [
+      ...dirs.map(dir => ({ path: dir, name: dir.slice(dir.lastIndexOf("/") + 1), isDir: true, size: 0 })),
+      ...demo.videos.map(({ path, name, size }) => ({ path, name, size, isDir: false })),
+    ].filter(item => item.path.slice(0, item.path.lastIndexOf("/")) === path);
+  },
   hide: async (paths: string[], category: string): Promise<number> => {
     if (!inTauri) {
       demo.entries = [
@@ -271,7 +282,7 @@ export const api = {
             category,
             addedAt: Math.floor(Date.now() / 1000),
             encrypted: demo.mode === "aes",
-            originDir: "/storage/emulated/0/Download",
+            originDir: v.path.slice(0, v.path.lastIndexOf("/")),
           })),
         ...demo.entries,
       ];

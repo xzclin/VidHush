@@ -5,17 +5,13 @@ import {
   formatTime,
   errText,
   type Entry,
-  type PickedVideo,
   type Snapshot,
 } from "./lib/api";
 import { fallbackGradient, loadCover } from "./lib/thumbs";
 import {
-  IconBack,
-  IconCheck,
   IconChevron,
   IconGrid,
   IconKey,
-  IconList,
   IconLock,
   IconMore,
   IconPlay,
@@ -30,6 +26,8 @@ import {
 import { SettingsPage } from "./Settings";
 import { LockScreen } from "./Lock";
 import Player from "./Player";
+import { SubHeader } from "./SubHeader";
+import { VideoPicker } from "./VideoPicker";
 
 type Screen = "vault" | "picker" | "settings";
 type View = "list" | "grid";
@@ -38,15 +36,12 @@ const ALL = "__all__";
 export default function App() {
   const [snap, setSnap] = createSignal<Snapshot | null>(null);
   const [screen, setScreen] = createSignal<Screen>("vault");
-  const [pickedVideos, setPickedVideos] = createSignal<PickedVideo[]>([]);
   const [filter, setFilter] = createSignal(ALL);
-  const [picked, setPicked] = createSignal<Set<string>>(new Set());
   const [targetCat, setTargetCat] = createSignal("default");
   const [sheet, setSheet] = createSignal<Entry | null>(null);
   const [playing, setPlaying] = createSignal<{ entry: Entry; path: string } | null>(null);
   const [toast, setToast] = createSignal("");
   const [loading, setLoading] = createSignal(true);
-  const [hiding, setHiding] = createSignal(false);
   const [unlocked, setUnlocked] = createSignal(false);
   const [dismissed, setDismissed] = createSignal(false);
   const [noAccess, setNoAccess] = createSignal(false);
@@ -97,25 +92,7 @@ export default function App() {
     return f === ALL ? entries() : entries().filter((e) => e.category === f);
   });
 
-  function openPicker() {
-    setPicked(new Set<string>());
-    setPickedVideos([]);
-    setScreen("picker");
-  }
-
-  async function pickFromSystem() {
-    try {
-      const items = await api.pickVideos();
-      const usable = items.filter((i) => i.path);
-      setPickedVideos(usable);
-      setPicked(new Set(usable.map((i) => i.path)));
-      if (items.length && usable.length < items.length) {
-        say(`${items.length - usable.length} 个视频无法读取本地文件，已跳过`);
-      }
-    } catch (e) {
-      say(errText(e));
-    }
-  }
+  const openPicker = () => setScreen("picker");
 
   async function play(e: Entry) {
     setSheet(null);
@@ -186,30 +163,6 @@ export default function App() {
     } catch (err) {
       say(errText(err));
     }
-  }
-
-  async function doHide() {
-    if (!picked().size || hiding()) return;
-    setHiding(true);
-    try {
-      const n = await api.hide(Array.from(picked()), targetCat());
-      setPicked(new Set<string>());
-      setPickedVideos([]);
-      await refresh();
-      setScreen("vault");
-      say(`已隐藏 ${n} 个`);
-    } catch (err) {
-      say(errText(err));
-    } finally {
-      setHiding(false);
-    }
-  }
-
-  function togglePick(path: string) {
-    const next = new Set(picked());
-    if (next.has(path)) next.delete(path);
-    else next.add(path);
-    setPicked(next);
   }
 
   return (
@@ -344,98 +297,9 @@ export default function App() {
           </Show>
 
           <Show when={screen() === "picker"}>
-            <SubHeader
-              title="选择视频"
-              onBack={() => setScreen("vault")}
-              action={
-                <button
-                  class="rounded-full bg-white px-4 py-1.5 text-[13px] font-semibold text-black disabled:opacity-25"
-                  disabled={!picked().size || hiding()}
-                  onClick={() => void doHide()}
-                >
-                  {hiding() ? "正在隐藏…" : `隐藏${picked().size ? ` ${picked().size}` : ""}`}
-                </button>
-              }
-            />
-            <div class="flex shrink-0 items-center gap-3 border-b border-white/[0.06] px-5 pb-3">
-              <select
-                class="rounded-full border border-white/10 bg-transparent px-3 py-1.5 text-[12px] text-white/60"
-                value={targetCat()}
-                onChange={(ev) => setTargetCat(ev.currentTarget.value)}
-              >
-                <For each={categories()}>{(c) => <option value={c.id}>{c.name}</option>}</For>
-              </select>
-              <div class="text-[12px] text-white/25">隐藏后归入该分类</div>
-            </div>
-            <main class="min-h-0 flex-1 overflow-y-auto">
-              <Show
-                when={pickedVideos().length > 0}
-                fallback={
-                  <div class="flex h-full flex-col items-center justify-center gap-4 px-10 text-center">
-                    <div class="text-white/15">
-                      <IconList size={30} stroke={1.2} />
-                    </div>
-                    <div class="text-[13.5px] leading-6 text-white/40">
-                      用系统文件管理器挑选视频
-                      <br />
-                      <span class="text-[11.5px] text-white/25">
-                        选择器里能直接预览，点过即选中
-                      </span>
-                    </div>
-                    <button
-                      class="rounded-full bg-white px-5 py-2.5 text-[13.5px] font-semibold text-black"
-                      onClick={() => void pickFromSystem()}
-                    >
-                      打开文件管理器
-                    </button>
-                  </div>
-                }
-              >
-                <For each={pickedVideos()}>
-                  {(v) => (
-                    <button
-                      class="flex w-full items-center gap-3.5 px-5 py-3 text-left"
-                      onClick={() => togglePick(v.path)}
-                    >
-                      <div class="relative h-12 w-[68px] shrink-0 overflow-hidden rounded-[10px] border border-white/[0.07] bg-white/[0.04]">
-                        <Show
-                          when={v.thumb}
-                          fallback={
-                            <div
-                              class="h-full w-full"
-                              style={{ background: fallbackGradient(v.name) }}
-                            />
-                          }
-                        >
-                          <img src={v.thumb} class="h-full w-full object-cover" alt="" />
-                        </Show>
-                      </div>
-                      <div class="min-w-0 flex-1">
-                        <div class="truncate text-[15px] font-medium tracking-tight text-white/90">
-                          {v.name}
-                        </div>
-                        <div class="mt-1 text-[12px] text-white/30">{formatSize(v.size)}</div>
-                      </div>
-                      <div
-                        class="grid h-[22px] w-[22px] shrink-0 place-items-center rounded-full border"
-                        classList={{
-                          "border-white bg-white text-black": picked().has(v.path),
-                          "border-white/15 text-transparent": !picked().has(v.path),
-                        }}
-                      >
-                        <IconCheck size={13} stroke={2.4} />
-                      </div>
-                    </button>
-                  )}
-                </For>
-                <button
-                  class="mx-5 mt-3 rounded-full border border-white/10 px-4 py-2 text-[12.5px] text-white/55"
-                  onClick={() => void pickFromSystem()}
-                >
-                  重新选择
-                </button>
-              </Show>
-            </main>
+            <VideoPicker categories={categories()} category={targetCat()} onCategory={setTargetCat}
+              onClose={() => setScreen("vault")} onRefresh={refresh}
+              onHidden={count => { setScreen("vault"); void refresh(); say(`已隐藏 ${count} 个`); }} />
           </Show>
 
           <Show when={screen() === "settings" && snap()}>
@@ -635,18 +499,6 @@ function GridCard(props: { entry: Entry; onPlay: () => void; onMore: () => void 
 
 function Center(props: { children: string }) {
   return <div class="grid h-full place-items-center text-[13px] text-white/30">{props.children}</div>;
-}
-
-function SubHeader(props: { title: string; onBack: () => void; action?: any }) {
-  return (
-    <header class="flex shrink-0 items-center gap-2 px-3 pb-3 pt-3">
-      <button class="grid h-9 w-9 place-items-center text-white/50" onClick={props.onBack}>
-        <IconBack size={19} />
-      </button>
-      <div class="flex-1 text-[16px] font-semibold tracking-tight">{props.title}</div>
-      {props.action}
-    </header>
-  );
 }
 
 function Tab(props: { active: boolean; onClick: () => void; children: any }) {

@@ -56,6 +56,9 @@ jobs:
       - name: Install frontend deps
         run: pnpm install --frozen-lockfile
 
+      - name: Check SD volume, file identity and rename round trip
+        run: bash scripts/test-file-picker.sh
+
       - name: Check cover requests and cache clearing
         run: pnpm test:covers
 

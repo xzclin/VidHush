@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Exercise the production file selection and transfer code without Android, GTK or a real SD card.
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/vh-picker-test.XXXXXXXX")
+trap 'case "$fixture" in "${TMPDIR:-/tmp}"/vh-picker-test.*) rm -rf -- "$fixture";; esac' EXIT
+cp "$repo/src-tauri/src/"{video_browser,file_transfer}.rs "$fixture/"
+printf 'mod file_transfer;\nmod video_browser;\n' > "$fixture/lib.rs"
+printf '[package]\nname="vh-picker-test"\nversion="0.0.0"\nedition="2021"\n[dependencies]\nserde={version="1",features=["derive"]}\n[lib]\npath="lib.rs"\n' > "$fixture/Cargo.toml"
+cargo test --lib --manifest-path "$fixture/Cargo.toml"
